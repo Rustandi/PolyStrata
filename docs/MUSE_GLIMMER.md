@@ -46,6 +46,20 @@ at eight rows. Both passes check every generated token ID, including intermediat
 and the finish reason. At least two distinct prompts must each have accepted and rejected
 guesses. The exact counts can vary with timing.
 
+For a separate CUDA regression check, add `--check-dense-override` to the original check
+command. It enables the INT8 kernel with `STRATA_DENSE_I8_TC_MIN_T=3` in both child
+processes. A copy and a short arithmetic request precede a 2,166-token prompt. That
+prompt starts generation ten rows before the sliding-window cache wraps. The default
+policy must reach at least three rows in a verification call. All three replies and
+a repeat of the last prompt must match serial decoding, token for token. The policy
+uses timings, so the sequence of window sizes can vary.
+
+The CUDA INT8 tensor core kernel normally starts at nine rows. Lowering its threshold
+can change the order in which values are added. During bounded verification Glimmer
+splits a projection into smaller calls to keep the same arithmetic as serial decoding.
+At a threshold of one it uses one row per call. The lookup window can still hold eight
+rows. The default threshold needs no extra calls.
+
 For direct engine use, pass token IDs with `--tokens` or the native `--serve` protocol. Render the
 GGUF template with its BOS token and parse the assistant message addressed to `user`. The end of
 a message to `self` is an intermediate boundary. Stopping there discards the answer.

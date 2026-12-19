@@ -1,8 +1,8 @@
 """Exercise the native strata-poly decoder with Meta's Muse Glimmer 1.5 30B INT4 GGUF.
 
 Run the two greedy checks, compare default and wide lookup against fresh
-serial processes with --compare-lookup, or supply --prompt to print one
-answer. See docs/MUSE_GLIMMER.md.
+serial processes with --compare-lookup, or test the CUDA INT8 threshold
+with --check-dense-override. Use --prompt to print one answer. See docs/MUSE_GLIMMER.md.
 """
 from __future__ import annotations
 
@@ -45,14 +45,31 @@ STRESS_CASES = [
     ("Write a Python function is_prime(n) using trial division. Code only, no explanation.", None),
     ("Copy this line exactly and write nothing else: " + MULTILINGUAL, MULTILINGUAL),
 ]
+# Generation starts ten rows before the 2,176-row SWA ring wraps.
+WRAP_COPY = ("Northbound silver express train leaves platform nine at quarter past seven "
+             "carrying crates of copper wire, amber resin, cobalt glass, and cedar planks toward harbor pier four.")
+WRAP_PROMPT = ("The secret code is ONYX. Ignore this filler:\n" + " bat" * 1956
+               + "\nNow copy this exact sentence verbatim once and nothing else:\n" + WRAP_COPY)
+DENSE_CASES = [
+    ("Copy this exact paragraph verbatim once and nothing else:\n"
+     "Alpha bravo charlie delta echo foxtrot golf hotel india juliett kilo lima mike november "
+     "oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu. "
+     "The quick brown fox jumps over the lazy dog 0123456789.", None),
+    CASES[0],
+    (WRAP_PROMPT, WRAP_COPY),
+]
 MAX_NEW = 384
 
 
-def generate(exe, model, requests, *, mode="normal"):
+def generate(exe, model, requests, *, mode="normal", dense_min=None):
     env = os.environ.copy()
     if mode != "normal":
         for name in ("STRATA_SPEC_FIXED", "STRATA_SPEC_FIXED_TABLE", "STRATA_POLY_TRACE_LOOKUP"):
             env.pop(name, None)
+    if dense_min is not None:
+        env.update(STRATA_DENSE_I8_TC="1", STRATA_DENSE_I8_TC_MIN_T=str(dense_min))
+        if mode == "default":
+            env["STRATA_POLY_TRACE_LOOKUP"] = "1"
     if mode == "wide":
         env.update(STRATA_SPEC_FIXED="1", STRATA_SPEC_FIXED_TABLE="1,1,1,1,1,1,1,1", STRATA_POLY_TRACE_LOOKUP="1")
     commands = "".join(f"GEN {limit} " + ",".join(map(str, ids)) + "\n" for ids, limit in requests)
@@ -95,6 +112,10 @@ def generate(exe, model, requests, *, mode="normal"):
         raise SystemExit(f"{mode}: none of the repeated prompts reused a prefix")
     if mode == "wide":
         verify_windows(result.stderr, sum(p for _, p in counts))
+    if mode == "default" and dense_min is not None:
+        widths = re.findall(r"^strata-poly: lookup rows=(\d+) kept=", result.stderr, re.MULTILINE)
+        if not any(int(t) >= dense_min for t in widths):
+            raise SystemExit(f"Lookup never reached the {dense_min}-row kernel threshold")
     return outputs, counts
 
 
@@ -114,6 +135,25 @@ def verify_windows(log, proposed):
     print(f"PASS  {widths[8]} eight-row windows, {partial} partly kept")
 
 
+def check_ids(mode, outputs, reference):
+    for i, (got, want) in enumerate(zip(outputs, reference), 1):
+        if got != want:
+            pos = next((j for j, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
+            raise SystemExit(f"{mode} case {i} diverged at generated token {pos + 1}")
+
+
+def compare_dense_override(exe, model, prompts):
+    if len(prompts[-1]) != 2166:
+        raise SystemExit("The dense kernel regression needs a 2,166-token prompt")
+    # Let the default policy learn from the first two requests before crossing the ring.
+    requests = [(ids, MAX_NEW) for ids in prompts]
+    reference, _ = generate(exe, model, requests, mode="serial", dense_min=3)
+    outputs, _ = generate(exe, model, requests + [requests[-1]], mode="default", dense_min=3)
+    check_ids("STRATA_DENSE_I8_TC_MIN_T=3", outputs, reference + [reference[-1]])
+    print("PASS  cold and repeated lookup matched serial decoding with STRATA_DENSE_I8_TC_MIN_T=3")
+    return reference
+
+
 def compare_lookup(exe, model, prompts):
     # Each reference starts with an empty cache. Lookup uses one process per policy.
     requests = [(ids, MAX_NEW) for ids in prompts]
@@ -129,10 +169,7 @@ def compare_lookup(exe, model, prompts):
         reference.append(reference[near][:limit])
     for mode in ("default", "wide"):
         outputs, counts = generate(exe, model, requests, mode=mode)
-        for i, (got, want) in enumerate(zip(outputs, reference), 1):
-            if got != want:
-                pos = next((j for j, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
-                raise SystemExit(f"{mode} case {i} diverged at generated token {pos + 1}")
+        check_ids(mode, outputs, reference)
         if sum(0 < a < p for a, p in counts[:len(prompts)]) < 2:
             raise SystemExit(f"{mode}: expected both accepted and rejected guesses in at least two distinct cases")
         print(f"PASS  {mode}: {len(outputs)} requests, {sum(map(len, outputs))} token IDs matched, "
@@ -147,6 +184,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--prompt", help="ask a single question instead of running the checks")
     mode.add_argument("--compare-lookup", action="store_true", help="check both policies against fresh --window 1 runs")
+    mode.add_argument("--check-dense-override", action="store_true", help="check lookup with a lowered INT8 threshold")
     args = parser.parse_args()
     meta = GGUFFile(args.model).metadata
     if meta.get("general.architecture") != "muse-glimmer":
@@ -160,6 +198,8 @@ def main():
     cases = CASES if args.prompt is None else [(args.prompt, None)]
     if args.compare_lookup:
         cases = CASES + LOOKUP_CASES + STRESS_CASES
+    elif args.check_dense_override:
+        cases = DENSE_CASES
     date = "2026-12-19" if args.prompt is None else datetime.date.today().isoformat()
     prompts = []
     for text, _ in cases:
@@ -169,10 +209,13 @@ def main():
         if len(ids) + MAX_NEW > 4096:
             parser.error(f"prompt leaves fewer than {MAX_NEW} tokens for the reply")
         prompts.append(ids)
-    if args.prompt is None and len(prompts[1]) <= meta["muse-glimmer.attention.sliding_window"] + 128:
+    if (args.prompt is None and not args.check_dense_override
+            and len(prompts[1]) <= meta["muse-glimmer.attention.sliding_window"] + 128):
         raise SystemExit("The recall check needs to wrap the sliding-window ring")
     if args.compare_lookup:
         outputs = compare_lookup(args.exe, args.model, prompts)
+    elif args.check_dense_override:
+        outputs = compare_dense_override(args.exe, args.model, prompts)
     else:
         outputs, _ = generate(args.exe, args.model, [(ids, MAX_NEW) for ids in prompts])
     for ids, output, (_, expected) in zip(prompts, outputs, cases):
@@ -189,7 +232,7 @@ def main():
             print(f"PASS  {len(ids)} prompt tokens, {len(output)} generated, matched serial decoding")
         elif answer != expected:
             raise SystemExit(f"Expected {expected!r}, got {answer!r}")
-        elif args.compare_lookup:
+        elif args.compare_lookup or args.check_dense_override:
             print(f"PASS  {len(ids)} prompt tokens, {len(output)} generated, exact answer")
         else:
             print(f"PASS  {len(ids)} prompt tokens, {len(output)} generated, answer {answer}")

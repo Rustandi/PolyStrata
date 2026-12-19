@@ -13228,8 +13228,8 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         xq = q8_;
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    // window() clears windowed_ before projecting the verified rows into wlogits_.
-    const bool exact = exact_window_mmvq_ && (windowed_ || y == wlogits_);
+    // window() clears windowed_ before projecting into wlogits_. keep() can replay rows while win_ is set.
+    const bool exact = exact_window_mmvq_ && (windowed_ || y == wlogits_ || win_ > 0);
     if (!exact && wide_mmvq::enabled() && wide_mmvq::run((int) w.type, w.p, xq, y, w.n_in, w.n_out, n, st_))
         return;
 #endif
@@ -13238,6 +13238,15 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
     const size_t token = kernels::native_q8_1_bytes(w.n_in);
 #if defined(STRATA_GPU_METAL)
     const int step = kernels::native_mmvq_max_rows((int) w.type, w.n_in, w.n_out);
+#elif defined(STRATA_POLY_MUSE_GLIMMER)
+    // native_mmvq() has its own INT8 tensor core dispatch at 9 rows by default.
+    // Stay below a lowered threshold for exact windows. At threshold 1 use the
+    // same one-row call as serial decoding. The input is already quantized.
+    static const int exact_step = [] {
+        const char* value = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
+        return value && *value ? std::clamp(std::atoi(value), 2, 9) - 1 : 8;
+    }();
+    const int step = exact ? exact_step : 8;
 #else
     const int step = 8;
 #endif
