@@ -8071,7 +8071,7 @@ size_t Engine::layout_prompt_buffers(int cap_rows, bool assign) {
         rr * 2 * (size_t) n_ff_exp_ * sizeof(float),
         rr * (size_t) n_ff_exp_ * sizeof(float),
         rr * (size_t) n_embd_ * sizeof(float),
-        rr * sizeof(float),
+        std::max(rr, (size_t) cap_rows) * sizeof(float),   // hf_ also serves dense projections
         Mmq::q8_bytes((int64_t) rr, n_embd_),
         Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
         prompt_mixed_tiles_ ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0,
@@ -11607,8 +11607,9 @@ void Engine::alloc() {
         prompt_lends_ = lends;
         prompt_mixed_tiles_ = mixed_tiles;
         prompt_q_max_ = q_max;
+        // hf_ holds one scale per dense row even when no rows are routed to experts.
         const size_t sizes[] = {rr * 2 * n_ff_exp_ * sizeof(float), rr * n_ff_exp_ * sizeof(float),
-                                rr * n_embd_ * sizeof(float), rr * sizeof(float),
+                                rr * n_embd_ * sizeof(float), std::max(rr, n) * sizeof(float),
                                 Mmq::q8_bytes((int64_t) rr, n_embd_), Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
                                 mixed_tiles ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0, Mmq::q8_bytes(rows_, q_max),
                                 two_scratch_ ? batch_floats * sizeof(float) : 0, prompt_lends_ ? 0 : work};

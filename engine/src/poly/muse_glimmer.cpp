@@ -81,9 +81,10 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
     if (B.swa) {
         Rope rope;
         rope.theta_scale = theta_scale_;
-        const long long* at = recording_ ? at_ : nullptr;
-        dsv4_rope(q_, q_, head_dim_, n_head_, 0, head_dim_, rope, pos_, 1, n, false, 0.f, false, st_, at);
-        dsv4_rope(k_, k_, head_dim_, n_kv_, 0, head_dim_, rope, pos_, 1, n, false, 0.f, false, st_, at);
+        // A recorded launch reads pairs of cache and rotary positions.
+        const long long* turns = recording_ ? at_ + 1 : nullptr;
+        dsv4_rope(q_, q_, head_dim_, n_head_, 0, head_dim_, rope, turn(pos_), 1, n, false, 0.f, false, st_, turns);
+        dsv4_rope(k_, k_, head_dim_, n_kv_, 0, head_dim_, rope, turn(pos_), 1, n, false, 0.f, false, st_, turns);
     }
     attend_cache(B, pos_, n);
     mul_sigmoid(att_, cur_, width, n, width, false, st_);
