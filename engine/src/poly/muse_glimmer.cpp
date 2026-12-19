@@ -12,6 +12,8 @@ namespace strata::poly {
 
 void MuseGlimmer::load_geometry() {
     check_tu_abi("muse-glimmer");
+    // The fast Q4_K MMA reduction changed a greedy pick on a copy prompt.
+    exact_window_mmvq_ = true;
     // All blocks are dense. There are no expert counts or next-token blocks.
     n_layer_ = n_dense_ = shape_i("block_count");
     n_embd_ = shape_i("embedding_length");

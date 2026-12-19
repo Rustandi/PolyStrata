@@ -7,6 +7,10 @@
 namespace strata::poly {
 
 class MuseGlimmer final : public Flint {
+public:
+    // Larger lookup bursts repeated the prompt instead of finishing the answer.
+    bool can_burst_window() const override { return false; }
+
 protected:
     void load_geometry() override;
     void begin_pass() override;

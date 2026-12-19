@@ -18,6 +18,19 @@ a 4,096-token context, 128-token prompt batches and low reasoning effort. The fi
 local attention window. Both replies must reach the end of turn. Add `--prompt "Your question"`
 to try a single message with the same settings.
 
+## Prompt lookup
+
+The default `--window 8` checks one known token and up to seven guesses from previous text
+in a single pass. It needs no extra model. Use `--window 1` for serial decoding. The window
+controls verification during generation and leaves the model's 2,048-token local attention
+window unchanged. Larger lookup bursts are disabled for Glimmer because they produced
+repeated text in testing.
+
+Add `--compare-lookup` to the check command to compare the default with `--window 1`.
+It runs six greedy requests per process, including an exact copy and a Python function.
+The check requires both accepted and rejected guesses, identical generated token IDs
+including intermediate messages, and an end of turn for each reply.
+
 For direct engine use, pass token IDs with `--tokens` or the native `--serve` protocol. Render the
 GGUF template with its BOS token and parse the assistant message addressed to `user`. The end of
 a message to `self` is an intermediate boundary. Stopping there discards the answer.
@@ -25,7 +38,5 @@ a message to `self` is an intermediate boundary. Stopping there discards the ans
 ## Limits
 
 This path runs one text sequence on one CUDA GPU with FP16 KV. The dense projections must fit on
-the GPU alongside the cache and scratch buffers. The check ran on a 16 GiB RTX 4080. The engine
-sets `--window 1` because speculative prompt lookup produced repeated text in testing. This setting
-controls guesses during decoding and leaves the model's 2,048-token local attention window intact.
+the GPU alongside the cache and scratch buffers. The check ran on a 16 GiB RTX 4080.
 Vision, draft models, setup discovery and the HTTP chat API are outside this path.

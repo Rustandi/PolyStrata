@@ -5529,9 +5529,7 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         if (!o.layer_split.empty()) throw std::runtime_error("Muse Glimmer supports a single GPU");
         if (o.batch > 0 || !o.draft_model.empty() || !o.dmtp_dir.empty())
             throw std::runtime_error("Muse Glimmer supports one sequence and no draft model");
-        // Prompt lookup also verifies speculative windows when there is no drafter.
-        if (o.window > 1) throw std::runtime_error("Muse Glimmer supports --window 1 only");
-        o.window = 1;
+        // The ordinary lookup window (up to eight rows) runs without a draft model.
         o.draft = false;
         o.gpu_experts = false;
         o.ram_experts_mib = -1;
@@ -13230,7 +13228,9 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         xq = q8_;
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (wide_mmvq::enabled() && wide_mmvq::run((int) w.type, w.p, xq, y, w.n_in, w.n_out, n, st_))
+    // window() clears windowed_ before projecting the verified rows into wlogits_.
+    const bool exact = exact_window_mmvq_ && (windowed_ || y == wlogits_);
+    if (!exact && wide_mmvq::enabled() && wide_mmvq::run((int) w.type, w.p, xq, y, w.n_in, w.n_out, n, st_))
         return;
 #endif
     // a launch takes up to 8 tokens (16 where Apple10's 16-row kernels take the matrix), and each comes out as it
