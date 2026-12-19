@@ -5602,10 +5602,9 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     if (!o.ple_gguf.empty() && !qwen4)
         throw std::runtime_error("--ple-gguf is supported only for qwen4exp; this is a '" + name + "' model");
     if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && !qwen4 && name != "kolibri1" && name != "flint" && name != "lfm2moe" &&
-        name != "laguna" && name != "inkling2_loop" &&
-        name != "inkling2")
-        throw std::runtime_error("--kv q8_0 is supported for qwen35moe, qwen4exp, kolibri1, flint, lfm2moe, laguna and "
-                                 "Inkling 2 models in v1; this is a '" + name + "' model");
+        name != "muse-glimmer" && name != "laguna" && name != "inkling2_loop" && name != "inkling2")
+        throw std::runtime_error("--kv q8_0 is supported for qwen35moe, qwen4exp, kolibri1, flint, lfm2moe, "
+                                 "muse-glimmer, laguna and Inkling 2 models in v1; this is a '" + name + "' model");
     // q4_0 is Qwen35's, Qwen4's and Inkling 2's (the other architectures read a q8_0 cache, not this one, and would
     // run fp16 without a word)
     if (o.kv_format == KvFmt::kQ4_0 && !qwen35 && !qwen4 && name != "inkling2_loop" && name != "inkling2")
@@ -10746,7 +10745,12 @@ void Engine::load(const Options& o) {
 
     // the token table stays in the file, a row a token, and embed() reads a row in whatever type it has
     const TensorInfo* te = gg_->find("token_embd.weight");
-    if (!te || te->shape.size() != 2 || (int64_t) te->shape[0] != n_embd_ || (int64_t) te->shape[1] != n_vocab_ ||
+    // Unsloth's Glimmer GGUF pads matrices to four dimensions with two trailing ones.
+    const MetaValue* te_arch = gg_->get("general.architecture");
+    const bool padded_te = te && te_arch && te_arch->s == "muse-glimmer" && te->shape.size() == 4 &&
+                           te->shape[2] == 1 && te->shape[3] == 1;
+    if (!te || (te->shape.size() != 2 && !padded_te) || (int64_t) te->shape[0] != n_embd_ ||
+        (int64_t) te->shape[1] != n_vocab_ ||
         type_block_values(te->type) <= 0 || n_embd_ % type_block_values(te->type) != 0 ||
         (te->type != kTypeF32 && !type_converts(te->type)))
         throw std::runtime_error("token_embd.weight must be [" + std::to_string(n_embd_) + ", " +

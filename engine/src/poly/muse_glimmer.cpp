@@ -1,4 +1,4 @@
-// The text graph of Meta's Muse Glimmer 1.5 30B INT4 GGUF.
+// The text graph of Muse Glimmer 1.5 30B GGUFs.
 #include "muse_glimmer.hpp"
 
 #include "runtime.hpp"
@@ -18,14 +18,18 @@ void MuseGlimmer::load_geometry() {
     n_layer_ = n_dense_ = shape_i("block_count");
     n_embd_ = shape_i("embedding_length");
     n_ff_ = shape_i("feed_forward_length");
-    n_vocab_ = shape_i("vocab_size");
+    // Some GGUF writers omit the redundant vocabulary size and RoPE overrides.
+    const TensorInfo* te = gg_->find("token_embd.weight");
+    n_vocab_ = meta_in(*gg_, "vocab_size") ? shape_i("vocab_size")
+                                           : te && te->shape.size() >= 2 ? (int) te->shape[1] : 0;
     n_head_ = shape_i("attention.head_count");
     n_kv_ = shape_i("attention.head_count_kv");
     head_dim_ = shape_i("attention.key_length");
     window_ = shape_i("attention.sliding_window");
+    const int rope_dim = meta_in(*gg_, "rope.dimension_count") ? shape_i("rope.dimension_count") : head_dim_;
     if (n_layer_ != 52 || n_embd_ != 6656 || n_ff_ != 19968 || n_vocab_ != 202048 ||
         n_head_ != 32 || n_kv_ != 2 || head_dim_ != 128 || shape_i("attention.value_length") != head_dim_ ||
-        shape_i("rope.dimension_count") != head_dim_ || window_ != 2048)
+        rope_dim != head_dim_ || window_ != 2048)
         throw std::runtime_error("unsupported Muse Glimmer geometry (expected 1.5 30B)");
     const MetaValue* pattern = meta_in(*gg_, "attention.sliding_window_pattern");
     if (!pattern || pattern->type != MetaType::ARRAY || pattern->items.size() != (size_t) n_layer_)
@@ -34,7 +38,7 @@ void MuseGlimmer::load_geometry() {
         if (item.type != MetaType::BOOL) throw std::runtime_error("expected a boolean sliding_window_pattern");
     if (!gg_->find("output.weight")) throw std::runtime_error("Muse Glimmer requires output.weight");
     rms_eps_ = shape_f("attention.layer_norm_rms_epsilon");
-    const float base = shape_f("rope.freq_base_swa");
+    const float base = shape_f(meta_in(*gg_, "rope.freq_base_swa") ? "rope.freq_base_swa" : "rope.freq_base");
     logit_scale_ = shape_f("logit_scale");
     cap_ = shape_f("final_logit_softcapping");
     for (float f : {rms_eps_, base, logit_scale_, cap_})

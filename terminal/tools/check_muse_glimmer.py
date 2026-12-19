@@ -1,4 +1,4 @@
-"""Exercise the native strata-poly decoder with Meta's Muse Glimmer 1.5 30B INT4 GGUF.
+"""Exercise the native strata-poly decoder with a Muse Glimmer 1.5 30B GGUF.
 
 Run the two greedy checks, compare default and wide lookup against fresh
 serial processes with --compare-lookup, or test the CUDA INT8 threshold
@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import datetime
+from functools import partial
 import os
 from pathlib import Path
 import re
@@ -61,7 +62,7 @@ DENSE_CASES = [
 MAX_NEW = 384
 
 
-def generate(exe, model, requests, *, mode="normal", dense_min=None):
+def generate(exe, model, requests, *, mode="normal", dense_min=None, max_context=4096, kv=None, kv_whole=False):
     env = os.environ.copy()
     if mode != "normal":
         for name in ("STRATA_SPEC_FIXED", "STRATA_SPEC_FIXED_TABLE", "STRATA_POLY_TRACE_LOOKUP"):
@@ -74,10 +75,11 @@ def generate(exe, model, requests, *, mode="normal", dense_min=None):
         env.update(STRATA_SPEC_FIXED="1", STRATA_SPEC_FIXED_TABLE="1,1,1,1,1,1,1,1", STRATA_POLY_TRACE_LOOKUP="1")
     commands = "".join(f"GEN {limit} " + ",".join(map(str, ids)) + "\n" for ids, limit in requests)
     result = subprocess.run(
-        [exe, "--model", model, "--serve", "--max-context", "4096", "--prompt-batch", "128",
+        [exe, "--model", model, "--serve", "--max-context", str(max_context), "--prompt-batch", "128",
+         *(["--kv", kv] if kv else []), *(["--kv-whole"] if kv_whole else []),
          *(["--window", "1"] if mode == "serial" else [])],
         input=commands + "QUIT\n", stdout=subprocess.PIPE, stderr=subprocess.PIPE if mode != "normal" else None,
-        text=True, env=env, timeout=600,
+        text=True, env=env, timeout=max(600, sum(len(ids) for ids, _ in requests) / 20),
     )
     if result.returncode:
         raise SystemExit(f"{mode} engine exited with {result.returncode}: {(result.stderr or '')[-1000:]}")
@@ -142,24 +144,24 @@ def check_ids(mode, outputs, reference):
             raise SystemExit(f"{mode} case {i} diverged at generated token {pos + 1}")
 
 
-def compare_dense_override(exe, model, prompts):
+def compare_dense_override(run, prompts):
     if len(prompts[-1]) != 2166:
         raise SystemExit("The dense kernel regression needs a 2,166-token prompt")
     # Let the default policy learn from the first two requests before crossing the ring.
     requests = [(ids, MAX_NEW) for ids in prompts]
-    reference, _ = generate(exe, model, requests, mode="serial", dense_min=3)
-    outputs, _ = generate(exe, model, requests + [requests[-1]], mode="default", dense_min=3)
+    reference, _ = run(requests, mode="serial", dense_min=3)
+    outputs, _ = run(requests + [requests[-1]], mode="default", dense_min=3)
     check_ids("STRATA_DENSE_I8_TC_MIN_T=3", outputs, reference + [reference[-1]])
     print("PASS  cold and repeated lookup matched serial decoding with STRATA_DENSE_I8_TC_MIN_T=3")
     return reference
 
 
-def compare_lookup(exe, model, prompts):
+def compare_lookup(run, prompts):
     # Each reference starts with an empty cache. Lookup uses one process per policy.
     requests = [(ids, MAX_NEW) for ids in prompts]
     reference = []
     for i, request in enumerate(requests, 1):
-        replies, _ = generate(exe, model, [request], mode="serial")
+        replies, _ = run([request], mode="serial")
         reference.append(replies[0])
         print(f"Serial reference {i}/{len(prompts)}", flush=True)
     # Repeat the near-copy immediately before cutting it off around the window boundary.
@@ -168,7 +170,7 @@ def compare_lookup(exe, model, prompts):
         requests.append((prompts[near], limit))
         reference.append(reference[near][:limit])
     for mode in ("default", "wide"):
-        outputs, counts = generate(exe, model, requests, mode=mode)
+        outputs, counts = run(requests, mode=mode)
         check_ids(mode, outputs, reference)
         if sum(0 < a < p for a, p in counts[:len(prompts)]) < 2:
             raise SystemExit(f"{mode}: expected both accepted and rejected guesses in at least two distinct cases")
@@ -181,14 +183,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--max-context", type=int, default=4096)
+    parser.add_argument("--kv", choices=["q8_0"], help="quantize both key and value caches")
+    parser.add_argument("--kv-whole", action="store_true", help="allocate the entire KV cache at load time")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--prompt", help="ask a single question instead of running the checks")
+    mode.add_argument("--prompt-file", type=Path, help="read a UTF-8 prompt from a file")
     mode.add_argument("--compare-lookup", action="store_true", help="check both policies against fresh --window 1 runs")
     mode.add_argument("--check-dense-override", action="store_true", help="check lookup with a lowered INT8 threshold")
     args = parser.parse_args()
     meta = GGUFFile(args.model).metadata
     if meta.get("general.architecture") != "muse-glimmer":
         parser.error("expected a Muse Glimmer GGUF")
+    if not MAX_NEW < args.max_context <= meta["muse-glimmer.context_length"]:
+        parser.error("context must allow room for a reply and fit the model's context limit")
+    if args.prompt_file is not None:
+        args.prompt = args.prompt_file.read_text(encoding="utf-8-sig")
+    run = partial(generate, args.exe, args.model, max_context=args.max_context, kv=args.kv, kv_whole=args.kv_whole)
     tok = Tokenizer.from_gguf(args.model)
     bos = tok.decode([meta["tokenizer.ggml.bos_token_id"]])
     with tempfile.TemporaryDirectory() as directory:
@@ -206,18 +217,18 @@ def main():
         rendered = template.render([{"role": "user", "content": text}], bos_token=bos,
                                    current_date=date, reasoning_effort="low")
         ids = tok.encode(rendered, parse_special=True)
-        if len(ids) + MAX_NEW > 4096:
+        if len(ids) + MAX_NEW > args.max_context:
             parser.error(f"prompt leaves fewer than {MAX_NEW} tokens for the reply")
         prompts.append(ids)
     if (args.prompt is None and not args.check_dense_override
             and len(prompts[1]) <= meta["muse-glimmer.attention.sliding_window"] + 128):
         raise SystemExit("The recall check needs to wrap the sliding-window ring")
     if args.compare_lookup:
-        outputs = compare_lookup(args.exe, args.model, prompts)
+        outputs = compare_lookup(run, prompts)
     elif args.check_dense_override:
-        outputs = compare_dense_override(args.exe, args.model, prompts)
+        outputs = compare_dense_override(run, prompts)
     else:
-        outputs, _ = generate(args.exe, args.model, [(ids, MAX_NEW) for ids in prompts])
+        outputs, _ = run([(ids, MAX_NEW) for ids in prompts])
     for ids, output, (_, expected) in zip(prompts, outputs, cases):
         if not output or output[-1] != meta["tokenizer.ggml.eot_token_id"]:
             raise SystemExit("Missing end of turn")

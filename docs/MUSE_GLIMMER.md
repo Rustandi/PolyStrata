@@ -18,6 +18,23 @@ a 4,096-token context, 128-token prompt batches and low reasoning effort. The fi
 local attention window. Both replies must reach the end of turn. Add `--prompt "Your question"`
 to try a single message with the same settings.
 
+## 8-bit key and value caches
+
+On CUDA, add `--kv q8_0` to store keys and values in Q8_0. Each 256-value row uses
+272 bytes including scales. This applies to both the 13 full attention layers and
+the 39 sliding-window layers. It can change the answer compared with FP16.
+The cache format is independent of the GGUF weight quantization.
+
+For the Unsloth UD-Q3_K_XL GGUF, try the following after substituting your paths.
+
+```sh
+python terminal/tools/check_muse_glimmer.py --exe build/strata-poly --model /models/Muse-Glimmer-1.5-30B-UD-Q3_K_XL.gguf --max-context 262144 --kv q8_0 --kv-whole
+```
+
+This reserves the full cache at startup. The two built-in prompts are short checks.
+Use `--prompt-file example.txt` for longer UTF-8 inputs. Allow 384 tokens for the
+reply, plus the chat template. Check for `q8_0 KV cache: 272 bytes a row` in the log.
+
 ## Prompt lookup
 
 Prompt lookup guesses what comes next from text the model has already seen. It needs no
@@ -66,7 +83,7 @@ a message to `self` is an intermediate boundary. Stopping there discards the ans
 
 ## Limits
 
-This path runs one text sequence on one CUDA GPU with FP16 KV. The dense projections must fit on
+This path runs one text sequence on one CUDA GPU with FP16 KV by default. The dense projections must fit on
 the GPU alongside the cache and scratch buffers. On a 16 GiB GPU use `--prompt-batch 128`
 as in the check. The default batch of 1,024 left no free memory reported by CUDA on the
 16 GiB RTX 4080 at `--max-context 8192`.
