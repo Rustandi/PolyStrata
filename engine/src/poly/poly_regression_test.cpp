@@ -5985,6 +5985,233 @@ int main() {
         }
     }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && defined(STRATA_POLY_MUSE_GLIMMER)
+    // 22. Muse Glimmer dim=128, per=16 FlashAttention (attend_batch) and FlashDecoding (attend) for FP16 & Q8_0:
+    //     verifies numerical accuracy vs FP64 CPU reference (global + wrapped SWA ring) and bitwise rows=1 vs rows=8
+    //     speculative parity (both eager and recorded at_ != nullptr) across multiple SPLIT16_KEYS=512 blocks.
+    {
+        constexpr int D = 128, H = 32, KV = 2, G = H / KV;
+        const float scale = 1.0f / std::sqrt((float) D);
+        auto make_val = [](size_t idx) -> float {
+            const uint32_t h = (uint32_t) ((idx * 2654435761ull) ^ (idx >> 7));
+            return ((float) (int32_t) (h & 1023u) - 512.0f) * 0.0018f;
+        };
+        auto fp16_to_f32 = [](uint16_t bits) -> float {
+            const uint32_t sign = (uint32_t) (bits & 0x8000u) << 16;
+            const uint32_t exp = (bits >> 10) & 0x1fu;
+            const uint32_t mant = bits & 0x3ffu;
+            uint32_t out = 0;
+            if (exp == 0) {
+                if (mant == 0) out = sign;
+                else {
+                    uint32_t m = mant, e = 113;
+                    while ((m & 0x400u) == 0) { m <<= 1; --e; }
+                    out = sign | (e << 23) | ((m & 0x3ffu) << 13);
+                }
+            } else if (exp == 31) {
+                out = sign | 0x7f800000u | (mant << 13);
+            } else {
+                out = sign | ((exp + 112u) << 23) | (mant << 13);
+            }
+            float f = 0.0f;
+            std::memcpy(&f, &out, sizeof(f));
+            return f;
+        };
+        auto cpu_ref = [&](const std::vector<float>& qh, const std::vector<float>& kh, const std::vector<float>& vh,
+                           int pos, int rows, int window, int ring) -> std::vector<float> {
+            std::vector<float> out((size_t) rows * H * D, 0.0f);
+            for (int t = 0; t < rows; ++t) {
+                const int own = pos + t;
+                const int lo = window > 0 ? std::max(0, own - window + 1) : 0;
+                for (int h = 0; h < H; ++h) {
+                    const int g = h / G;
+                    double mx = -INFINITY;
+                    std::vector<double> sc((size_t) (own - lo + 1));
+                    for (int k = lo; k <= own; ++k) {
+                        const int kr = ring > 0 ? (k % ring) : k;
+                        double dot = 0.0;
+                        const float* qp = qh.data() + ((size_t) t * H + h) * D;
+                        const float* kp = kh.data() + ((size_t) kr * KV + g) * D;
+                        for (int d = 0; d < D; ++d) dot += (double) qp[d] * (double) kp[d];
+                        const double s = dot * (double) scale;
+                        sc[(size_t) (k - lo)] = s;
+                        if (s > mx) mx = s;
+                    }
+                    double sum = 0.0;
+                    for (double& s : sc) { s = std::exp(s - mx); sum += s; }
+                    float* op = out.data() + ((size_t) t * H + h) * D;
+                    for (int d = 0; d < D; ++d) {
+                        double acc = 0.0;
+                        for (int k = lo; k <= own; ++k) {
+                            const int kr = ring > 0 ? (k % ring) : k;
+                            acc += sc[(size_t) (k - lo)] * (double) vh[((size_t) kr * KV + g) * D + d];
+                        }
+                        op[d] = (float) (acc / sum);
+                    }
+                }
+            }
+            return out;
+        };
+        auto max_abs_diff = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+            float m = 0.0f;
+            for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+            return m;
+        };
+
+        cudaStream_t st = nullptr;
+        cudaStreamCreate(&st);
+        constexpr int TOTAL_K = 1120, PREFILL_ROWS = 37, DEC_ROWS = 8, DEC_POS = 1090;
+        constexpr int SWA_WIN = 96, SWA_RING = 128, SWA_POS = 180;
+        const size_t kv_w = (size_t) KV * D;
+        const size_t kv_sw = (size_t) KV * (D / 32);
+        std::vector<float> h_k(TOTAL_K * kv_w), h_v(TOTAL_K * kv_w);
+        for (size_t i = 0; i < h_k.size(); ++i) {
+            h_k[i] = make_val(i * 3 + 1);
+            h_v[i] = make_val(i * 5 + 7);
+        }
+        std::vector<float> h_q(PREFILL_ROWS * (size_t) H * D);
+        for (size_t i = 0; i < h_q.size(); ++i) h_q[i] = make_val(i * 11 + 19);
+
+        float *d_ksrc = nullptr, *d_vsrc = nullptr, *d_q = nullptr, *d_out = nullptr, *d_score = nullptr;
+        uint16_t *d_kf16 = nullptr, *d_vf16 = nullptr, *d_ks = nullptr, *d_vs = nullptr;
+        int8_t *d_kc = nullptr, *d_vc = nullptr;
+        long long* d_at = nullptr;
+        const size_t score_floats = size_t(4) << 20;
+        cudaMalloc(&d_ksrc, h_k.size() * sizeof(float));
+        cudaMalloc(&d_vsrc, h_v.size() * sizeof(float));
+        cudaMalloc(&d_q, h_q.size() * sizeof(float));
+        cudaMalloc(&d_out, h_q.size() * sizeof(float));
+        cudaMalloc(&d_score, score_floats * sizeof(float));
+        cudaMalloc(&d_kf16, TOTAL_K * kv_w * sizeof(uint16_t));
+        cudaMalloc(&d_vf16, TOTAL_K * kv_w * sizeof(uint16_t));
+        cudaMalloc(&d_kc, TOTAL_K * kv_w * sizeof(int8_t));
+        cudaMalloc(&d_vc, TOTAL_K * kv_w * sizeof(int8_t));
+        cudaMalloc(&d_ks, TOTAL_K * kv_sw * sizeof(uint16_t));
+        cudaMalloc(&d_vs, TOTAL_K * kv_sw * sizeof(uint16_t));
+        cudaMalloc(&d_at, 16 * sizeof(long long));
+
+        cudaMemcpy(d_ksrc, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_vsrc, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice);
+        store_f16(d_ksrc, d_kf16, (int) kv_w, 0, TOTAL_K, st);
+        store_f16(d_vsrc, d_vf16, (int) kv_w, 0, TOTAL_K, st);
+        store_q8(d_ksrc, d_kc, d_ks, (int) kv_w, 0, TOTAL_K, st);
+        store_q8(d_vsrc, d_vc, d_vs, (int) kv_w, 0, TOTAL_K, st);
+        cudaStreamSynchronize(st);
+
+        // Reconstruct exact quantized FP16 and Q8_0 host copies for tight CPU reference.
+        std::vector<uint16_t> kf16_h(TOTAL_K * kv_w), vf16_h(TOTAL_K * kv_w);
+        std::vector<int8_t> kc_h(TOTAL_K * kv_w), vc_h(TOTAL_K * kv_w);
+        std::vector<uint16_t> ks_h(TOTAL_K * kv_sw), vs_h(TOTAL_K * kv_sw);
+        cudaMemcpy(kf16_h.data(), d_kf16, kf16_h.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(vf16_h.data(), d_vf16, vf16_h.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(kc_h.data(), d_kc, kc_h.size(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(vc_h.data(), d_vc, vc_h.size(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(ks_h.data(), d_ks, ks_h.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(vs_h.data(), d_vs, vs_h.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+        std::vector<float> k_f16_ref(TOTAL_K * kv_w), v_f16_ref(TOTAL_K * kv_w);
+        std::vector<float> k_q8_ref(TOTAL_K * kv_w), v_q8_ref(TOTAL_K * kv_w);
+        for (size_t i = 0; i < TOTAL_K * kv_w; ++i) {
+            k_f16_ref[i] = fp16_to_f32(kf16_h[i]);
+            v_f16_ref[i] = fp16_to_f32(vf16_h[i]);
+            k_q8_ref[i] = (float) kc_h[i] * fp16_to_f32(ks_h[i / 32]);
+            v_q8_ref[i] = (float) vc_h[i] * fp16_to_f32(vs_h[i / 32]);
+        }
+
+        const Kvq8 kq{d_kc, d_ks}, vq{d_vc, d_vs};
+        std::vector<float> got(h_q.size());
+        // 22a/b/c/d: FlashAttention prefill (blas=nullptr proves fused flash128 ran without cuBLAS fallback)
+        attend_batch(nullptr, d_q, d_kf16, d_vf16, 73, PREFILL_ROWS, d_score, score_floats, nullptr, d_out, D, H, KV,
+                     scale, st, 0, 0, false);
+        cudaStreamSynchronize(st);
+        cudaMemcpy(got.data(), d_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        const float err_fa_f16 = max_abs_diff(got, cpu_ref(h_q, k_f16_ref, v_f16_ref, 73, PREFILL_ROWS, 0, 0));
+        expect(err_fa_f16 < 2e-3f, "dim=128 per=16 FlashAttention FP16 global prefill matches FP64 reference");
+
+        attend_batch(nullptr, d_q, nullptr, nullptr, 73, PREFILL_ROWS, d_score, score_floats, nullptr, d_out, D, H, KV,
+                     scale, st, 0, 0, false, kq, vq);
+        cudaStreamSynchronize(st);
+        cudaMemcpy(got.data(), d_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        const float err_fa_q8 = max_abs_diff(got, cpu_ref(h_q, k_q8_ref, v_q8_ref, 73, PREFILL_ROWS, 0, 0));
+        expect(err_fa_q8 < 2e-3f, "dim=128 per=16 FlashAttention Q8_0 global prefill matches FP64 reference");
+
+        attend_batch(nullptr, d_q, d_kf16, d_vf16, SWA_POS, PREFILL_ROWS, d_score, score_floats, nullptr, d_out, D, H,
+                     KV, scale, st, SWA_WIN, SWA_RING, false);
+        cudaStreamSynchronize(st);
+        cudaMemcpy(got.data(), d_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        const float err_swa_f16 =
+            max_abs_diff(got, cpu_ref(h_q, k_f16_ref, v_f16_ref, SWA_POS, PREFILL_ROWS, SWA_WIN, SWA_RING));
+        expect(err_swa_f16 < 2e-3f, "dim=128 per=16 FlashAttention FP16 wrapped SWA ring matches FP64 reference");
+
+        attend_batch(nullptr, d_q, nullptr, nullptr, SWA_POS, PREFILL_ROWS, d_score, score_floats, nullptr, d_out, D, H,
+                     KV, scale, st, SWA_WIN, SWA_RING, false, kq, vq);
+        cudaStreamSynchronize(st);
+        cudaMemcpy(got.data(), d_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        const float err_swa_q8 =
+            max_abs_diff(got, cpu_ref(h_q, k_q8_ref, v_q8_ref, SWA_POS, PREFILL_ROWS, SWA_WIN, SWA_RING));
+        expect(err_swa_q8 < 2e-3f, "dim=128 per=16 FlashAttention Q8_0 wrapped SWA ring matches FP64 reference");
+
+        // 22e/f/g: FlashDecoding across multiple SPLIT16_KEYS=512 blocks + bitwise rows=1 vs rows=8 + recorded at_
+        std::vector<float> q_dec(h_q.begin(), h_q.begin() + (size_t) DEC_ROWS * H * D);
+        std::vector<float> dec_f16_ref = cpu_ref(q_dec, k_f16_ref, v_f16_ref, DEC_POS, DEC_ROWS, 0, 0);
+        std::vector<float> dec_q8_ref = cpu_ref(q_dec, k_q8_ref, v_q8_ref, DEC_POS, DEC_ROWS, 0, 0);
+        std::vector<float> dec_multi(q_dec.size()), dec_serial(q_dec.size()), dec_rec(q_dec.size());
+        long long h_at[2] = {DEC_POS, DEC_POS};
+        cudaMemcpy(d_at, h_at, sizeof(h_at), cudaMemcpyHostToDevice);
+
+        // FP16 FlashDecoding
+        attend(d_q, d_kf16, d_vf16, DEC_POS, DEC_ROWS, d_score, 2, d_out, D, H, KV, scale, st, 0, 0, false, nullptr, 0,
+               score_floats);
+        cudaStreamSynchronize(st);
+        cudaMemcpy(dec_multi.data(), d_out, dec_multi.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        for (int t = 0; t < DEC_ROWS; ++t) {
+            attend(d_q + (size_t) t * H * D, d_kf16, d_vf16, DEC_POS + t, 1, d_score, 2, d_out + (size_t) t * H * D, D,
+                   H, KV, scale, st, 0, 0, false, nullptr, 0, score_floats);
+        }
+        cudaStreamSynchronize(st);
+        cudaMemcpy(dec_serial.data(), d_out, dec_serial.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        attend(d_q, d_kf16, d_vf16, 0, DEC_ROWS, d_score, 2, d_out, D, H, KV, scale, st, 0, 0, false, d_at, TOTAL_K,
+               score_floats);
+        expect(cudaStreamSynchronize(st) == cudaSuccess,
+               "dim=128 per=16 FlashDecoding FP16 kernels completed with zero CUDA errors");
+        cudaMemcpy(dec_rec.data(), d_out, dec_rec.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        expect(max_abs_diff(dec_multi, dec_f16_ref) < 2e-4f,
+               "dim=128 per=16 FlashDecoding FP16 matches FP64 reference across SPLIT16_KEYS=512 blocks");
+        expect(std::memcmp(dec_multi.data(), dec_serial.data(), dec_multi.size() * sizeof(float)) == 0,
+               "dim=128 per=16 FlashDecoding FP16 rows=8 is bitwise identical to serial rows=1");
+        expect(std::memcmp(dec_multi.data(), dec_rec.data(), dec_multi.size() * sizeof(float)) == 0,
+               "dim=128 per=16 FlashDecoding FP16 recorded at_ is bitwise identical to eager");
+
+        // Q8_0 FlashDecoding
+        attend(d_q, nullptr, nullptr, DEC_POS, DEC_ROWS, d_score, 2, d_out, D, H, KV, scale, st, 0, 0, false, nullptr,
+               0, score_floats, kq, vq);
+        cudaStreamSynchronize(st);
+        cudaMemcpy(dec_multi.data(), d_out, dec_multi.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        for (int t = 0; t < DEC_ROWS; ++t) {
+            attend(d_q + (size_t) t * H * D, nullptr, nullptr, DEC_POS + t, 1, d_score, 2, d_out + (size_t) t * H * D,
+                   D, H, KV, scale, st, 0, 0, false, nullptr, 0, score_floats, kq, vq);
+        }
+        cudaStreamSynchronize(st);
+        cudaMemcpy(dec_serial.data(), d_out, dec_serial.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        attend(d_q, nullptr, nullptr, 0, DEC_ROWS, d_score, 2, d_out, D, H, KV, scale, st, 0, 0, false, d_at, TOTAL_K,
+               score_floats, kq, vq);
+        expect(cudaStreamSynchronize(st) == cudaSuccess,
+               "dim=128 per=16 FlashDecoding Q8_0 kernels completed with zero CUDA errors");
+        cudaMemcpy(dec_rec.data(), d_out, dec_rec.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        expect(max_abs_diff(dec_multi, dec_q8_ref) < 2e-4f,
+               "dim=128 per=16 FlashDecoding Q8_0 matches FP64 reference across SPLIT16_KEYS=512 blocks");
+        expect(std::memcmp(dec_multi.data(), dec_serial.data(), dec_multi.size() * sizeof(float)) == 0,
+               "dim=128 per=16 FlashDecoding Q8_0 rows=8 is bitwise identical to serial rows=1");
+        expect(std::memcmp(dec_multi.data(), dec_rec.data(), dec_multi.size() * sizeof(float)) == 0,
+               "dim=128 per=16 FlashDecoding Q8_0 recorded at_ is bitwise identical to eager");
+
+        cudaFree(d_at); cudaFree(d_vs); cudaFree(d_ks); cudaFree(d_vc); cudaFree(d_kc);
+        cudaFree(d_vf16); cudaFree(d_kf16); cudaFree(d_score); cudaFree(d_out); cudaFree(d_q);
+        cudaFree(d_vsrc); cudaFree(d_ksrc);
+        cudaStreamDestroy(st);
+    }
+#endif
+
     std::printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace strata::poly {
 namespace {
@@ -2395,13 +2396,147 @@ attn_split_kernel(const float* __restrict__ q, const half* __restrict__ kcache, 
                             blockIdx.z);
 }
 
+// attend() for a few tokens over the whole conversation, for heads of 128 values in groups of 16 (Muse Glimmer's),
+// over either an fp16 or a q8_0 cache: each block takes SPLIT16_KEYS keys of one KV head and one token, cooperatively
+// loads SPLIT16_TILE K/V rows into shared memory once for all 16 heads (8 warps, 2 heads per warp), runs exact
+// ascending online softmax so a token produces identical bits regardless of batch size (tokens 1..8), and writes
+// partial (o, m, l) to `part` for attn_join_kernel<128, SPLIT16_KEYS>.
+constexpr int SPLIT16_KEYS = 512, SPLIT16_TILE = 16, SPLIT16_WARPS = 8;
+
+template <bool Q8>
+__device__ __forceinline__ void
+attn_split16_body(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
+                  float* __restrict__ part, int n_head, int kv_heads, long long pos, int first, int tokens, float scale,
+                  int blocks, const long long* __restrict__ at, int t, const int8_t* __restrict__ kcodes,
+                  const uint16_t* __restrict__ kscales, size_t krs, size_t kss, const int8_t* __restrict__ vcodes,
+                  const uint16_t* __restrict__ vscales, size_t vrs, size_t vss) {
+    constexpr int DIM = 128;
+    __shared__ float sk[SPLIT16_TILE][DIM], sv[SPLIT16_TILE][DIM];
+    const int g = blockIdx.y, b = blockIdx.x, lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
+    const long long p = (at ? *at : pos) + first;
+    const long long k0 = (long long) b * SPLIT16_KEYS, span = p + tokens;
+    if (k0 >= span) return;
+    const int nk = (int) min((long long) SPLIT16_KEYS, span - k0);
+    const long long own = p + t + 1;
+    const int h0 = g * 16 + 2 * w, h1 = h0 + 1;
+    const float* qbase = q + (size_t(first) + t) * n_head * DIM;
+    const float4 q0 = *reinterpret_cast<const float4*>(qbase + size_t(h0) * DIM + 4 * lane);
+    const float4 q1 = *reinterpret_cast<const float4*>(qbase + size_t(h1) * DIM + 4 * lane);
+    float o0x = 0.0f, o0y = 0.0f, o0z = 0.0f, o0w = 0.0f;
+    float o1x = 0.0f, o1y = 0.0f, o1z = 0.0f, o1w = 0.0f;
+    float m0 = -INFINITY, l0 = 0.0f, m1 = -INFINITY, l1 = 0.0f;
+    const int lr = threadIdx.x >> 4, lc = (threadIdx.x & 15) << 3;
+    const size_t k_rs = krs ? krs : size_t(kv_heads) * DIM;
+    const size_t k_ss = kss ? kss : (k_rs >> 5);
+    const size_t v_rs = vrs ? vrs : size_t(kv_heads) * DIM;
+    const size_t v_ss = vss ? vss : (v_rs >> 5);
+    for (int base = 0; base < nk; base += SPLIT16_TILE) {
+        const int nt = min(SPLIT16_TILE, nk - base);
+        if (lr < nt) {
+            const long long key = k0 + base + lr;
+            if constexpr (Q8) {
+                const size_t koff = size_t(key) * k_rs + size_t(g) * DIM + lc;
+                const int2 kr = *reinterpret_cast<const int2*>(kcodes + koff);
+                const float kd = kv_q8_finite_f32(kscales[size_t(key) * k_ss + ((size_t(g) * DIM + lc) >> 5)]);
+                *reinterpret_cast<float4*>(&sk[lr][lc]) = make_float4(
+                    (float) (int8_t) (kr.x & 0xff) * kd, (float) (int8_t) ((kr.x >> 8) & 0xff) * kd,
+                    (float) (int8_t) ((kr.x >> 16) & 0xff) * kd, (float) (int8_t) (kr.x >> 24) * kd);
+                *reinterpret_cast<float4*>(&sk[lr][lc + 4]) = make_float4(
+                    (float) (int8_t) (kr.y & 0xff) * kd, (float) (int8_t) ((kr.y >> 8) & 0xff) * kd,
+                    (float) (int8_t) ((kr.y >> 16) & 0xff) * kd, (float) (int8_t) (kr.y >> 24) * kd);
+                const size_t voff = size_t(key) * v_rs + size_t(g) * DIM + lc;
+                const int2 vr = *reinterpret_cast<const int2*>(vcodes + voff);
+                const float vd = kv_q8_finite_f32(vscales[size_t(key) * v_ss + ((size_t(g) * DIM + lc) >> 5)]);
+                *reinterpret_cast<float4*>(&sv[lr][lc]) = make_float4(
+                    (float) (int8_t) (vr.x & 0xff) * vd, (float) (int8_t) ((vr.x >> 8) & 0xff) * vd,
+                    (float) (int8_t) ((vr.x >> 16) & 0xff) * vd, (float) (int8_t) (vr.x >> 24) * vd);
+                *reinterpret_cast<float4*>(&sv[lr][lc + 4]) = make_float4(
+                    (float) (int8_t) (vr.y & 0xff) * vd, (float) (int8_t) ((vr.y >> 8) & 0xff) * vd,
+                    (float) (int8_t) ((vr.y >> 16) & 0xff) * vd, (float) (int8_t) (vr.y >> 24) * vd);
+            } else {
+                const size_t off = (size_t(key) * kv_heads + g) * DIM + lc;
+                const uint4 kr = *reinterpret_cast<const uint4*>(kcache + off);
+                const float2 k01 = __half22float2(*reinterpret_cast<const half2*>(&kr.x));
+                const float2 k23 = __half22float2(*reinterpret_cast<const half2*>(&kr.y));
+                const float2 k45 = __half22float2(*reinterpret_cast<const half2*>(&kr.z));
+                const float2 k67 = __half22float2(*reinterpret_cast<const half2*>(&kr.w));
+                *reinterpret_cast<float4*>(&sk[lr][lc]) = make_float4(k01.x, k01.y, k23.x, k23.y);
+                *reinterpret_cast<float4*>(&sk[lr][lc + 4]) = make_float4(k45.x, k45.y, k67.x, k67.y);
+                const uint4 vr = *reinterpret_cast<const uint4*>(vcache + off);
+                const float2 v01 = __half22float2(*reinterpret_cast<const half2*>(&vr.x));
+                const float2 v23 = __half22float2(*reinterpret_cast<const half2*>(&vr.y));
+                const float2 v45 = __half22float2(*reinterpret_cast<const half2*>(&vr.z));
+                const float2 v67 = __half22float2(*reinterpret_cast<const half2*>(&vr.w));
+                *reinterpret_cast<float4*>(&sv[lr][lc]) = make_float4(v01.x, v01.y, v23.x, v23.y);
+                *reinterpret_cast<float4*>(&sv[lr][lc + 4]) = make_float4(v45.x, v45.y, v67.x, v67.y);
+            }
+        }
+        __syncthreads();
+        const int valid_nt = (int) max(0LL, min((long long) nt, own - (k0 + base)));
+        for (int r = 0; r < valid_nt; ++r) {
+            const float4 kv = *reinterpret_cast<const float4*>(&sk[r][4 * lane]);
+            const float s0 = warp_sum(q0.x * kv.x + q0.y * kv.y + q0.z * kv.z + q0.w * kv.w) * scale;
+            const float s1 = warp_sum(q1.x * kv.x + q1.y * kv.y + q1.z * kv.z + q1.w * kv.w) * scale;
+            const float nm0 = fmaxf(m0, s0);
+            const float a0 = m0 == -INFINITY ? 0.0f : expf(m0 - nm0);
+            const float w0 = expf(s0 - nm0);
+            l0 = l0 * a0 + w0;
+            m0 = nm0;
+            const float nm1 = fmaxf(m1, s1);
+            const float a1 = m1 == -INFINITY ? 0.0f : expf(m1 - nm1);
+            const float w1 = expf(s1 - nm1);
+            l1 = l1 * a1 + w1;
+            m1 = nm1;
+            const float4 vv = *reinterpret_cast<const float4*>(&sv[r][4 * lane]);
+            o0x = o0x * a0 + w0 * vv.x;
+            o0y = o0y * a0 + w0 * vv.y;
+            o0z = o0z * a0 + w0 * vv.z;
+            o0w = o0w * a0 + w0 * vv.w;
+            o1x = o1x * a1 + w1 * vv.x;
+            o1y = o1y * a1 + w1 * vv.y;
+            o1z = o1z * a1 + w1 * vv.z;
+            o1w = o1w * a1 + w1 * vv.w;
+        }
+        __syncthreads();
+    }
+    float* out0 = part + ((size_t(t) * n_head + h0) * blocks + b) * (DIM + 2);
+    out0[4 * lane + 0] = o0x;
+    out0[4 * lane + 1] = o0y;
+    out0[4 * lane + 2] = o0z;
+    out0[4 * lane + 3] = o0w;
+    if (lane == 0) {
+        out0[DIM] = m0;
+        out0[DIM + 1] = l0;
+    }
+    float* out1 = part + ((size_t(t) * n_head + h1) * blocks + b) * (DIM + 2);
+    out1[4 * lane + 0] = o1x;
+    out1[4 * lane + 1] = o1y;
+    out1[4 * lane + 2] = o1z;
+    out1[4 * lane + 3] = o1w;
+    if (lane == 0) {
+        out1[DIM] = m1;
+        out1[DIM + 1] = l1;
+    }
+}
+
+template <bool Q8>
+__global__ void __launch_bounds__(SPLIT16_WARPS * WARP)
+attn_split16_kernel(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
+                    float* __restrict__ part, int n_head, int kv_heads, long long pos, int first, int tokens,
+                    float scale, int blocks, const long long* __restrict__ at, const int8_t* __restrict__ kcodes,
+                    const uint16_t* __restrict__ kscales, size_t krs, size_t kss, const int8_t* __restrict__ vcodes,
+                    const uint16_t* __restrict__ vscales, size_t vrs, size_t vss) {
+    attn_split16_body<Q8>(q, kcache, vcache, part, n_head, kv_heads, pos, first, tokens, scale, blocks, at, blockIdx.z,
+                          kcodes, kscales, krs, kss, vcodes, vscales, vrs, vss);
+}
+
 // The blocks of attn_split_kernel added up for a head of a token: each block's sums scaled to the largest score.  A
 // warp takes every JOIN_WARPS-th block, a lane DIM / 32 values, and the warps' sums are added in their order; a block
 // past the token's own rows has none it attends and is skipped, so the sums are the same whatever tokens the call
 // has.  A head's sink, with `sinks`, takes its share of the weight as one more score that weighs no value.
 constexpr int JOIN_WARPS = 16;
 
-template <int DIM>
+template <int DIM, int SK = SPLIT_KEYS>
 __device__ __forceinline__ void
 attn_join_body(const float* __restrict__ part, float* __restrict__ out, int n_head, long long pos, int first,
                int tokens, int blocks, const long long* __restrict__ at, const float* __restrict__ sinks, int t,
@@ -2410,7 +2545,7 @@ attn_join_body(const float* __restrict__ part, float* __restrict__ out, int n_he
     __shared__ float top[JOIN_WARPS], sl[JOIN_WARPS], so[JOIN_WARPS][DIM];
     const int h = blockIdx.x, lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
     const long long p = (at ? *at : pos) + first;
-    const int used = int((p + tokens + SPLIT_KEYS - 1) / SPLIT_KEYS);   // the blocks the split kernel wrote
+    const int used = int((p + tokens + SK - 1) / SK);   // the blocks the split kernel wrote
     const float* pb = part + (size_t(t) * n_head + h) * blocks * (DIM + 2);
     float mx = -INFINITY;
     for (int b = threadIdx.x; b < used; b += JOIN_WARPS * WARP) mx = fmaxf(mx, pb[size_t(b) * (DIM + 2) + DIM]);
@@ -2454,12 +2589,12 @@ attn_join_body(const float* __restrict__ part, float* __restrict__ out, int n_he
     for (int u = 0; u < VALS; ++u) y[VALS * lane + u] = sum > 0.0f ? s[u] / sum : 0.0f;
 }
 
-template <int DIM>
+template <int DIM, int SK = SPLIT_KEYS>
 __global__ void __launch_bounds__(JOIN_WARPS * WARP)
 attn_join_kernel(const float* __restrict__ part, float* __restrict__ out, int n_head, long long pos, int first,
                  int tokens, int blocks, const long long* __restrict__ at, const float* __restrict__ sinks,
                  float* __restrict__ ml_out = nullptr) {
-    attn_join_body<DIM>(part, out, n_head, pos, first, tokens, blocks, at, sinks, blockIdx.y, ml_out);
+    attn_join_body<DIM, SK>(part, out, n_head, pos, first, tokens, blocks, at, sinks, blockIdx.y, ml_out);
 }
 
 // The split kernels for a step's sequences of an fp16 cache, sequence k's token t at blockIdx.z = 2 * k + t (the
@@ -2992,59 +3127,102 @@ attn_flash64_kernel(const float* __restrict__ q, const half* __restrict__ kcache
 #endif
 }
 
-// attend_batch() for heads of 128 values in groups of 8 (Flint's), the way attn_flash64_kernel goes, with a window
-// over a ring of rows and a sink a head: a launch block takes FLASH128_TOKENS tokens of a group, 128 rows of queries
-// with a token's 8 heads side by side, a warp two tokens, and walks the keys 64 at a time.  The walk starts at a
-// multiple of 64, so a token's keys go in the same blocks whatever tokens the call has beside it: a block it attends
-// none of changes none of its sums.  The two buffers of keys and values take 68 KiB, past the 48 a block has without
-// asking: the launch asks for them (attend_batch()).
-constexpr int FLASH128_TOKENS = 16, FLASH128_KEYS = 64, FLASH128_ROW = 128 + 8;
+// attend_batch() for heads of 128 values in groups of G = 8 (Flint's) or G = 16 (Muse Glimmer's), over either an fp16
+// or a q8_0 cache, the way attn_flash64_kernel goes, with a window over a ring of rows and a sink a head.  A warp has
+// 16 rows of queries: two tokens' 8 heads (G = 8) or one token's 16 heads (G = 16).  FP16 double-buffers K/V via
+// cp.async (68 KiB dynamic shared memory); Q8_0 dequantizes directly into a single 34 KiB shared-memory tile.
+constexpr int FLASH128_WARPS = 8, FLASH128_TOKENS = 2 * FLASH128_WARPS, FLASH128_KEYS = 64, FLASH128_ROW = 128 + 8;
+template <int G> constexpr int kFlash128Tokens = G == 8 ? 2 * FLASH128_WARPS : FLASH128_WARPS;
 constexpr int FLASH128_SMEM = 2 * 2 * FLASH128_KEYS * FLASH128_ROW * int(sizeof(half));
+constexpr int FLASH128_Q8_SMEM = 2 * FLASH128_KEYS * FLASH128_ROW * int(sizeof(half));
 
-__global__ void __launch_bounds__(FLASH128_TOKENS / 2 * WARP)
+template <int G, bool Q8>
+__global__ void __launch_bounds__(FLASH128_WARPS * WARP)
 attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
                      float* __restrict__ out, int rows, int n_head, int kv_heads, long long pos, float scale_log2,
-                     int window, int ring, const float* __restrict__ sinks) {
+                     int window, int ring, const float* __restrict__ sinks,
+                     const int8_t* __restrict__ kcodes = nullptr, const uint16_t* __restrict__ kscales = nullptr,
+                     size_t krs = 0, size_t kss = 0, const int8_t* __restrict__ vcodes = nullptr,
+                     const uint16_t* __restrict__ vscales = nullptr, size_t vrs = 0, size_t vss = 0) {
 #if STRATA_POLY_MMA
-    constexpr int DIM = 128, G = 8, KEYS = FLASH128_KEYS, ROW = FLASH128_ROW;
+    constexpr int DIM = 128, KEYS = FLASH128_KEYS, ROW = FLASH128_ROW, TOKENS = kFlash128Tokens<G>;
+    constexpr int BUFS = Q8 ? 1 : 2;
     extern __shared__ __align__(16) half flash_sm[];
     half(*ks)[KEYS][ROW] = reinterpret_cast<half(*)[KEYS][ROW]>(flash_sm);
-    half(*vs)[KEYS][ROW] = reinterpret_cast<half(*)[KEYS][ROW]>(flash_sm + 2 * KEYS * ROW);
-    const int g = blockIdx.y, t0 = blockIdx.x * FLASH128_TOKENS, lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
-    const int gid = lane / 4, tig = lane % 4, head = g * G + gid;
-    const int tok[2] = {t0 + 2 * w, t0 + 2 * w + 1};   // the thread's rows gid and gid + 8: a head of two tokens
+    half(*vs)[KEYS][ROW] = reinterpret_cast<half(*)[KEYS][ROW]>(flash_sm + BUFS * KEYS * ROW);
+    const int g = blockIdx.y;
+    const int t0 = (window == 0 ? (gridDim.x - 1 - blockIdx.x) : blockIdx.x) * TOKENS;
+    const int lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
+    const int gid = lane / 4, tig = lane % 4;
+    const int tok[2] = {G == 8 ? t0 + 2 * w : t0 + w, G == 8 ? t0 + 2 * w + 1 : t0 + w};
+    const int head[2] = {g * G + gid, G == 8 ? g * G + gid : g * G + gid + 8};
     uint32_t qa[8][4];   // a block of 16 values a step, in log2 units
     for (int k = 0; k < 8; ++k)
         for (int i = 0; i < 2; ++i)
             for (int hi = 0; hi < 2; ++hi) {
                 float2 x = make_float2(0.0f, 0.0f);
                 if (tok[i] < rows)
-                    x = *reinterpret_cast<const float2*>(q + (size_t(tok[i]) * n_head + head) * DIM + 16 * k +
+                    x = *reinterpret_cast<const float2*>(q + (size_t(tok[i]) * n_head + head[i]) * DIM + 16 * k +
                                                          8 * hi + 2 * tig);
                 qa[k][i + 2 * hi] = half2_bits(x.x * scale_log2, x.y * scale_log2);
             }
     float o[16][4], m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
     for (int n = 0; n < 16; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
     // the block's tokens attend positions [lo, hi): from the first one's window to the last one
-    const long long hi = pos + min(t0 + FLASH128_TOKENS, rows);
+    const long long hi = pos + min(t0 + TOKENS, rows);
     const long long lo = window > 0 ? max(0LL, pos + t0 - window + 1) : 0;
+    const size_t k_rs = krs ? krs : size_t(kv_heads) * DIM;
+    const size_t k_ss = kss ? kss : (k_rs >> 5);
+    const size_t v_rs = vrs ? vrs : size_t(kv_heads) * DIM;
+    const size_t v_ss = vss ? vss : (v_rs >> 5);
     const auto fetch = [&](int buf, long long k0) {
-        for (int i = threadIdx.x; i < KEYS * DIM / 8; i += FLASH128_TOKENS / 2 * WARP) {
-            const int r = i / (DIM / 8), c = 8 * (i % (DIM / 8));
-            const long long key = k0 + r;
-            const bool whole = key >= lo && key < hi;   // the others are zeros, which no weight reads
-            const size_t at = whole ? (size_t(ring > 0 ? key % ring : key) * kv_heads + g) * DIM + c : 0;
-            flash_copy(&ks[buf][r][c], kcache + at, whole);
-            flash_copy(&vs[buf][r][c], vcache + at, whole);
+        if constexpr (Q8) {
+            for (int i = threadIdx.x; i < KEYS * DIM / 8; i += FLASH128_WARPS * WARP) {
+                const int r = i / (DIM / 8), c = 8 * (i % (DIM / 8));
+                const long long key = k0 + r;
+                if (key >= lo && key < hi) {
+                    const size_t row_idx = size_t(ring > 0 ? key % ring : key);
+                    const size_t koff = row_idx * k_rs + size_t(g) * DIM + c;
+                    const int2 kr = *reinterpret_cast<const int2*>(kcodes + koff);
+                    const float kd = kv_q8_finite_f32(kscales[row_idx * k_ss + ((size_t(g) * DIM + c) >> 5)]);
+                    *reinterpret_cast<uint4*>(&ks[0][r][c]) = make_uint4(
+                        half2_bits((float) (int8_t) (kr.x & 0xff) * kd, (float) (int8_t) ((kr.x >> 8) & 0xff) * kd),
+                        half2_bits((float) (int8_t) ((kr.x >> 16) & 0xff) * kd, (float) (int8_t) (kr.x >> 24) * kd),
+                        half2_bits((float) (int8_t) (kr.y & 0xff) * kd, (float) (int8_t) ((kr.y >> 8) & 0xff) * kd),
+                        half2_bits((float) (int8_t) ((kr.y >> 16) & 0xff) * kd, (float) (int8_t) (kr.y >> 24) * kd));
+                    const size_t voff = row_idx * v_rs + size_t(g) * DIM + c;
+                    const int2 vr = *reinterpret_cast<const int2*>(vcodes + voff);
+                    const float vd = kv_q8_finite_f32(vscales[row_idx * v_ss + ((size_t(g) * DIM + c) >> 5)]);
+                    *reinterpret_cast<uint4*>(&vs[0][r][c]) = make_uint4(
+                        half2_bits((float) (int8_t) (vr.x & 0xff) * vd, (float) (int8_t) ((vr.x >> 8) & 0xff) * vd),
+                        half2_bits((float) (int8_t) ((vr.x >> 16) & 0xff) * vd, (float) (int8_t) (vr.x >> 24) * vd),
+                        half2_bits((float) (int8_t) (vr.y & 0xff) * vd, (float) (int8_t) ((vr.y >> 8) & 0xff) * vd),
+                        half2_bits((float) (int8_t) ((vr.y >> 16) & 0xff) * vd, (float) (int8_t) (vr.y >> 24) * vd));
+                } else {
+                    *reinterpret_cast<uint4*>(&ks[0][r][c]) = make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4*>(&vs[0][r][c]) = make_uint4(0, 0, 0, 0);
+                }
+            }
+        } else {
+            for (int i = threadIdx.x; i < KEYS * DIM / 8; i += FLASH128_WARPS * WARP) {
+                const int r = i / (DIM / 8), c = 8 * (i % (DIM / 8));
+                const long long key = k0 + r;
+                const bool whole = key >= lo && key < hi;   // the others are zeros, which no weight reads
+                const size_t at = whole ? (size_t(ring > 0 ? key % ring : key) * kv_heads + g) * DIM + c : 0;
+                flash_copy(&ks[buf][r][c], kcache + at, whole);
+                flash_copy(&vs[buf][r][c], vcache + at, whole);
+            }
+            flash_commit();
         }
-        flash_commit();
     };
     const long long first = lo / KEYS * KEYS;
-    fetch(0, first);
+    if constexpr (!Q8) fetch(0, first);
     int buf = 0;
-    for (long long k0 = first; k0 < hi; k0 += KEYS, buf ^= 1) {
+    for (long long k0 = first; k0 < hi; k0 += KEYS, buf ^= (Q8 ? 0 : 1)) {
         __syncthreads();   // the buffer the last block was worked on in is free
-        if (k0 + KEYS < hi) {
+        if constexpr (Q8) {
+            fetch(0, k0);
+        } else if (k0 + KEYS < hi) {
             fetch(buf ^ 1, k0 + KEYS);
             flash_wait<1>();
         } else {
@@ -3061,13 +3239,16 @@ attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcach
                 mma16816(s[n], qa[k + 1], b + 2);
             }
         }
+        const bool edge = k0 + KEYS > pos + t0 || (window > 0 && k0 <= pos + t0 + TOKENS - 1 - window);
         for (int i = 0; i < 2; ++i) {
             const long long own = pos + tok[i];   // the row's token attends positions (own - window, own]
             float mx = -INFINITY;
             for (int n = 0; n < 8; ++n)
                 for (int j = 2 * i; j < 2 * i + 2; ++j) {
-                    const long long key = k0 + 8 * n + 2 * tig + j % 2;
-                    if (key > own || (window > 0 && key <= own - window)) s[n][j] = -INFINITY;
+                    if (edge) {
+                        const long long key = k0 + 8 * n + 2 * tig + j % 2;
+                        if (key > own || (window > 0 && key <= own - window)) s[n][j] = -INFINITY;
+                    }
                     mx = fmaxf(mx, s[n][j]);
                 }
             mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
@@ -3103,18 +3284,19 @@ attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcach
         l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
         float f = 1.0f;
         if (sinks) {   // the sink, in log2 units like the scores, as one more weight of no value
-            const float sink = sinks[head] * 1.44269504f, now = fmaxf(m[i], sink);
+            const float sink = sinks[head[i]] * 1.44269504f, now = fmaxf(m[i], sink);
             f = exp2f(m[i] - now);
             l[i] = l[i] * f + exp2f(sink - now);
         }
         if (tok[i] >= rows) continue;
-        float* y = out + (size_t(tok[i]) * n_head + head) * DIM + 2 * tig;
+        float* y = out + (size_t(tok[i]) * n_head + head[i]) * DIM + 2 * tig;
         for (int n = 0; n < 16; ++n)
             *reinterpret_cast<float2*>(y + 8 * n) = make_float2(o[n][2 * i] * f / l[i], o[n][2 * i + 1] * f / l[i]);
     }
 #else
     (void) q, (void) kcache, (void) vcache, (void) out, (void) rows, (void) n_head, (void) kv_heads, (void) pos,
-        (void) scale_log2, (void) window, (void) ring, (void) sinks;   // never launched without the tensor cores
+        (void) scale_log2, (void) window, (void) ring, (void) sinks, (void) kcodes, (void) kscales, (void) krs,
+        (void) kss, (void) vcodes, (void) vscales, (void) vrs, (void) vss;   // never launched without the tensor cores
 #endif
 }
 
@@ -5001,6 +5183,13 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
     const int most = grid(size_t(at ? room : pos + rows), SPLIT_KEYS);
     const int fit = (int) std::min<size_t>(chunk, score_floats / (size_t(n_head) * most * (dim + 2)));
     const bool split64 = dim == 64 && per == 4, split128 = dim == 128 && per == 8;
+    const int most16 = grid(size_t(at ? room : pos + rows), SPLIT16_KEYS);
+    const int fit16 = (int) std::min<size_t>(rows, score_floats / (size_t(n_head) * most16 * (dim + 2)));
+    static const bool split128_16_on = [] {
+        const char* v = std::getenv("STRATA_FLASH128_16");
+        return !(v && v[0] == '0');
+    }();
+    const bool split128_16 = split128_16_on && dim == 128 && per == 16 && (kq == vq);
 #if defined(STRATA_USE_HIP)
     // STRATA_HIP_SPLIT_ATTEND=1 (opt-in): up to 4 tokens over a long q8_0 cache, heads of 256 values in groups of 8, in one flash-decoding pass that
     // reads each key and value once for all the tokens (hip_split_attend.cuh).  `part_floats` of `score` hold its partial sums.
@@ -5019,6 +5208,25 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
         }
     }
 #endif
+    if (split128_16 && window == 0 && ring == 0 && !whole && fit16 > 0) {
+        for (int first = 0, c = 0; first < rows; first += c) {
+            c = std::min(fit16, rows - first);
+            const int blocks = grid(size_t(at ? room : pos + first + c), SPLIT16_KEYS);
+            const dim3 split(blocks, kv_heads, c), join(n_head, c);
+            if (kq) {
+                attn_split16_kernel<true><<<split, SPLIT16_WARPS * WARP, 0, cs(stream)>>>(
+                    q, nullptr, nullptr, score, n_head, kv_heads, (long long) pos, first, c, scale, blocks, at,
+                    kq8.codes, kq8.scales, kq8.rs, kq8.ss, vq8.codes, vq8.scales, vq8.rs, vq8.ss);
+            } else {
+                attn_split16_kernel<false><<<split, SPLIT16_WARPS * WARP, 0, cs(stream)>>>(
+                    q, (const half*) kcache, (const half*) vcache, score, n_head, kv_heads, (long long) pos, first, c,
+                    scale, blocks, at, nullptr, nullptr, 0, 0, nullptr, nullptr, 0, 0);
+            }
+            attn_join_kernel<128, SPLIT16_KEYS><<<join, JOIN_WARPS * WARP, 0, cs(stream)>>>(
+                score, out, n_head, (long long) pos, first, c, blocks, at, sinks, ml_out);
+        }
+        return;
+    }
     if ((split64 || split128) && window == 0 && ring == 0 && !whole && !kq && !vq && fit > 0) {
         for (int first = 0, c = 0; first < rows; first += c) {
             c = std::min(fit, rows - first);
@@ -5911,16 +6119,35 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
             scale * 1.44269504f);
         return;
     }
-    if (dim == 128 && per == 8 && !whole && !ml_out && kq8.codes == nullptr && vq8.codes == nullptr && !bias &&
-        kernels_ptx() >= 80) {
-        // the device's own setting: asked on whichever card the call is for
-        const cudaError_t e =
-            cudaFuncSetAttribute(attn_flash128_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, FLASH128_SMEM);
-        if (e != cudaSuccess)
-            throw std::runtime_error(std::string("attend_batch: shared memory: ") + cudaGetErrorString(e));
-        attn_flash128_kernel<<<dim3(grid(rows, FLASH128_TOKENS), kv_heads), FLASH128_TOKENS / 2 * WARP, FLASH128_SMEM, cs(stream)>>>(
-            q, (const half*) kcache, (const half*) vcache, out, rows, n_head, kv_heads, (long long) pos,
-            scale * 1.44269504f, window, ring, sinks);
+    static const bool flash128_ext_on = [] {
+        const char* v = std::getenv("STRATA_FLASH128_16");
+        return !(v && v[0] == '0');
+    }();
+    const bool kq_in = kq8.codes != nullptr, vq_in = vq8.codes != nullptr;
+    if (dim == 128 && (per == 8 || (per == 16 && flash128_ext_on)) && !whole && !ml_out && (kq_in == vq_in) &&
+        (!kq_in || flash128_ext_on) && !bias && kernels_ptx() >= 80) {
+        const auto launch_f128 = [&](auto g_tag, auto q8_tag) {
+            constexpr int G = decltype(g_tag)::value;
+            constexpr bool Q8 = decltype(q8_tag)::value;
+            const auto k = attn_flash128_kernel<G, Q8>;
+            constexpr int smem = Q8 ? FLASH128_Q8_SMEM : FLASH128_SMEM;
+            if constexpr (!Q8) {
+                const cudaError_t e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+                if (e != cudaSuccess)
+                    throw std::runtime_error(std::string("attend_batch: shared memory: ") + cudaGetErrorString(e));
+            }
+            k<<<dim3(grid(rows, kFlash128Tokens<G>), kv_heads), FLASH128_WARPS * WARP, smem, cs(stream)>>>(
+                q, (const half*) kcache, (const half*) vcache, out, rows, n_head, kv_heads, (long long) pos,
+                scale * 1.44269504f, window, ring, sinks, kq8.codes, kq8.scales, kq8.rs, kq8.ss, vq8.codes, vq8.scales,
+                vq8.rs, vq8.ss);
+        };
+        if (per == 8) {
+            if (kq_in) launch_f128(std::integral_constant<int, 8>{}, std::true_type{});
+            else launch_f128(std::integral_constant<int, 8>{}, std::false_type{});
+        } else {
+            if (kq_in) launch_f128(std::integral_constant<int, 16>{}, std::true_type{});
+            else launch_f128(std::integral_constant<int, 16>{}, std::false_type{});
+        }
         return;
     }
     if (dim == 256 && (per == 8 || per == 16) && window == 0 && ring == 0 && !whole && !sinks && !ml_out &&

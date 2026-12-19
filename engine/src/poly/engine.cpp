@@ -5588,7 +5588,6 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     const bool qwen4 = name == "qwen4exp";
     if (name == "muse-glimmer") {
 #if defined(STRATA_POLY_MUSE_GLIMMER)
-        if (!o.layer_split.empty()) throw std::runtime_error("Muse Glimmer supports a single GPU");
         if (o.batch > 0 || !o.draft_model.empty() || !o.dmtp_dir.empty())
             throw std::runtime_error("Muse Glimmer supports one sequence and no draft model");
         // The ordinary lookup window (up to eight rows) runs without a draft model.
