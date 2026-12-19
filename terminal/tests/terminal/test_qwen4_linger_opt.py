@@ -1194,6 +1194,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             out_linger, cfg_linger_def = dry_run_full(16, "--mode", "linger")
             self.assertIn("STRATA_METAL_STAGE_SORT=1", out_linger)
             self.assertIn("STRATA_METAL_STAGERS=8", out_linger)
+            self.assertNotIn("STRATA_METAL_BASINKV_QSA_PREFILL=", out_linger)
             self.assertEqual(P.flag_value(cfg_linger_def["args"], "--partial-window"), "4")
             self.assertNotIn("--window", cfg_linger_def["args"])
             self.assertEqual(P.flag_value(cfg_linger_def["args"], "--prefill-skip-weight"), "0.04")
@@ -1215,6 +1216,9 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             idx = proc_gr0.stdout.index(marker)
             cfg_tr = json.loads(proc_gr0.stdout[proc_gr0.stdout.index("\n", idx) + 1:].strip())
             self.assertIn("--trace-events", cfg_tr["args"])
+
+            out_qsa0, _ = dry_run_full(16, "--mode", "linger", STRATA_METAL_BASINKV_QSA_PREFILL="0")
+            self.assertIn("STRATA_METAL_BASINKV_QSA_PREFILL=0", out_qsa0)
 
             # Explicit --mode linger --batch 1 escape hatch on 16 / 18 / 24 / 48 / 96 GB switches cleanly to 1-slot Q8_0 KV
             for ram_gb, exp_ctx, exp_conv, exp_sp, exp_snap, exp_budget in (

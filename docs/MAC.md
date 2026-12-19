@@ -730,8 +730,15 @@ You can turn each feature off separately.
   long prompts. It defaults to off. For automatic CPU selection, `STRATA_POLY_SME_DISK_CAP`
   limits disk-only experts per layer to 16 by default. `STRATA_POLY_SME_MAX_REQ` limits
   the short-prompt policy to 1024 tokens by default. Zero removes that length limit.
-- `STRATA_METAL_BASINKV_QSA_PREFILL=1` turns on QSA-sparse BasinKV prefill for Qwen4. It selects past
-  cold blocks while keeping the sink, local context and current pack. It is off by default.
+- `STRATA_METAL_BASINKV_QSA_PREFILL` controls QSA-sparse BasinKV prefill for Qwen4 on Metal when
+  `--basinkv --basinkv-qsa` is active. It is on by default (`auto` / `1` / `on` / `true` / `yes`):
+  for chunks past the 4,096-token staging window, it selects past cold blocks with the QSA indexer
+  while keeping the sink, local context and current pack. Prompts up to 4,096 tokens stay exact.
+  On a 16 GiB Apple M4 with `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` at 64.8K tokens, this raised prefill
+  from 244.3 to 387.0 tok/s (+58.4%), lowered peak physical memory from 8,710 to 8,343 MiB with
+  0 swapouts, and matched exact dense output (3/3 needle recall). Set
+  `STRATA_METAL_BASINKV_QSA_PREFILL=0` (or `off` / `false` / `no`) to restore exact dense BasinKV
+  prefill.
 - `STRATA_METAL_MAX_READ_MIB` caps the host residual buffer used for multi-batch prompt reads on
   Metal. The default (`auto`) uses `total_ram / 64`, clamped to 64..2048 MiB (so 128 GiB and above
   stay at 2048 MiB). Set `0` to keep the full 2048 MiB cap, or an integer in 64..2048 MiB.

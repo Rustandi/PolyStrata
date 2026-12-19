@@ -820,6 +820,51 @@ bool mm_rows(int64_t cols) {
     if(b==MmBackend::Metal3Simdgroup) return (cols%32)==0;
     return false;
 }
+const void* dq_to_half_cached(const void* w, int type, int64_t nr, int64_t nc, void* s) {
+    if(!w || nr<=0 || nc<=0 || nr>INT32_MAX || nc>INT32_MAX) return nullptr;
+    if(type==1) return w;
+    if(!mm_rows(nc) || (nc%16)!=0) return nullptr;
+    if(uint64_t(nr) > uint64_t(kDqMax/2) / uint64_t(nc)) return nullptr;
+    const size_t half_bytes=size_t(nr)*size_t(nc)*2;
+    const bool is_planar_q8=__builtin_expect(
+        type==8 && poly::metal_planar_q8_registry_active() && poly::metal_planar_q8_is_registered(w),0);
+    const char* qname=is_planar_q8?nullptr:quant_name(type);
+    if(!is_planar_q8 && (!qname || (nc%block_values(type))!=0)) return nullptr;
+
+    void* cur_dq=nullptr;
+    bool dq_hit=false;
+    const LayerDqCache::Key key{w,type,nr,nc,0};
+    if(__builtin_expect(layer_dq_cache().is_active_for(s),0) && !gpu::stream_capturing(static_cast<gpu::Stream>(s))) {
+        cur_dq=layer_dq_cache().lookup_or_alloc(s,key,half_bytes,dq_hit);
+    }
+    const bool in_layer_cache=cur_dq!=nullptr;
+    if(!cur_dq) cur_dq=dq_store_ensure(half_bytes);
+    if(!cur_dq) return nullptr;
+    if(!dq_hit) {
+        try {
+            if(is_planar_q8) {
+                poly::planar_q8_dq_to_f16(w,cur_dq,nr,nc,s);
+            } else {
+                MArgs m;m.p[0]=w;m.p[1]=cur_dq;m.row_bytes=quant::row_bytes(type,nc);m.ni=int(nc);m.no=int(nr);
+                const uint64_t threads=uint64_t(nr)*uint64_t(nc/16);
+                if(__builtin_expect(gpu::metal::prof_level()>0,0))
+                    gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize,uint64_t(m.row_bytes)*uint64_t(nr)+2ULL*uint64_t(nr)*uint64_t(nc),0});
+                const gpu::metal::Access modes[2]={gpu::metal::Access::R,gpu::metal::Access::W};
+                const size_t sizes[2]={size_t(m.row_bytes)*size_t(nr),half_bytes};
+                const bool is_m3=(mm_backend()==MmBackend::Metal3Simdgroup);
+                const char* dq_lib=is_m3?"poly_mm_m3":"poly_mm";
+                const std::string& dq_src=is_m3?mm_m3_source():mm_source();
+                const std::string dq_name=std::string(is_m3?"poly_dq_m3_":"poly_dq_")+qname;
+                dispatch(dq_lib,dq_src,dq_name.c_str(),m,s,
+                         {uint32_t((threads+255)/256),1,1},256,{m.p,2,true,nullptr,modes,sizes});
+            }
+        } catch (...) {
+            if(in_layer_cache) layer_dq_cache().rollback_alloc(s,key,cur_dq);
+            throw;
+        }
+    }
+    return cur_dq;
+}
 bool mm_gemm_ready() { return mm_allowed && gpu::metal::optimize() && mm_ready(); }
 bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec prec,void* s) {
     if(!mm_allowed || m<=0 || n<=0 || k<=0 || !gpu::metal::optimize()) return false;
@@ -2043,6 +2088,7 @@ Mmq::Mmq() {
                 gpu::metal::pipeline("poly_mm",mmsrc.c_str(),"poly_gemm_half_half_64_32_2",error);
                 prewarm_gdn_mpp();
                 prewarm_qsa_mpp();
+                prewarm_gr_mpp();
             }
             if(metal_gemm_splitk_active()) {
                 const auto& mmsrc=mm_source();
@@ -2443,34 +2489,7 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
         return;
     }
     if(mm_rows(nc) && !bounds && !ids && ld==nr && total>=kDqRows && half_bytes<=kDqMax) {
-        void* cur_dq=nullptr;
-        bool dq_hit=false;
-        const LayerDqCache::Key key{w,type,nr,nc,0};
-        if(__builtin_expect(layer_dq_cache().is_active_for(s),0) && !gpu::stream_capturing(static_cast<gpu::Stream>(s))) {
-            cur_dq=layer_dq_cache().lookup_or_alloc(s,key,half_bytes,dq_hit);
-        }
-        const bool in_layer_cache=cur_dq!=nullptr;
-        if(!cur_dq) cur_dq=dq_store_ensure(half_bytes);
-        if(cur_dq) {
-            if(!dq_hit) {
-                MArgs m;m.p[0]=w;m.p[1]=cur_dq;m.row_bytes=quant::row_bytes(type,nc);m.ni=int(nc);m.no=int(nr);
-                const uint64_t threads=uint64_t(nr)*uint64_t(nc/16);
-                if(__builtin_expect(gpu::metal::prof_level()>0,0))
-                    gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize,uint64_t(m.row_bytes)*nr+2ULL*uint64_t(nr)*nc,0});
-                const gpu::metal::Access modes[2]={gpu::metal::Access::R,gpu::metal::Access::W};
-                const size_t sizes[2]={size_t(m.row_bytes)*size_t(nr),2ULL*size_t(nr)*size_t(nc)};
-                try {
-                    const bool is_m3=(mm_backend()==MmBackend::Metal3Simdgroup);
-                    const char* dq_lib=is_m3?"poly_mm_m3":"poly_mm";
-                    const std::string& dq_src=is_m3?mm_m3_source():mm_source();
-                    const std::string dq_name=std::string(is_m3?"poly_dq_m3_":"poly_dq_")+quant_name(type);
-                    dispatch(dq_lib,dq_src,dq_name.c_str(),m,s,
-                             {uint32_t((threads+255)/256),1,1},256,{m.p,2,true,nullptr,modes,sizes});
-                } catch (...) {
-                    if(in_layer_cache) layer_dq_cache().rollback_alloc(s,key,cur_dq);
-                    throw;
-                }
-            }
+        if(const void* cur_dq=dq_to_half_cached(w,type,nr,nc,s)) {
             mm_gemm(x,cur_dq,y,int(total),int(nr),int(nc),false,s);
             return;
         }

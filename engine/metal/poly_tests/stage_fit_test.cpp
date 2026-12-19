@@ -1,6 +1,9 @@
 #include "engine.hpp"
 #include "poly_memory_defaults.hpp"
 #include "runtime.hpp"
+#if defined(STRATA_GPU_METAL)
+#include "../src/poly/hw_topo.hpp"
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -238,6 +241,98 @@ void test_parse_metal_moe_agg_window_env() {
         CHECK(threw);
     }
 }
+
+void test_agg_win_outer_gating() {
+    // 1. partition_agg_windows: empty / null
+    CHECK(Engine::partition_agg_windows(nullptr, 0, 8192).empty());
+    CHECK(Engine::partition_agg_windows(nullptr, 4, 8192).empty());
+
+    // 2. Single window (all packs <= max_window)
+    {
+        const int pm[] = {512, 512, 512, 100};
+        const auto wins = Engine::partition_agg_windows(pm, 4, 8192);
+        CHECK(wins.size() == 1);
+        CHECK(wins[0].p0 == 0 && wins[0].p1 == 4 && wins[0].tokens == 1636);
+    }
+
+    // 3. Exact multi-window (32 * 512 = 16384 with max_window = 8192 -> 2 equal windows)
+    {
+        std::vector<int> pm(32, 512);
+        const auto wins = Engine::partition_agg_windows(pm.data(), (int) pm.size(), 8192);
+        CHECK(wins.size() == 2);
+        CHECK(wins[0].p0 == 0 && wins[0].p1 == 16 && wins[0].tokens == 8192);
+        CHECK(wins[1].p0 == 16 && wins[1].p1 == 32 && wins[1].tokens == 8192);
+    }
+
+    // 4. Ragged tail window (16 * 512 + 108 with max_window = 8192 -> 16-pack agg + 1-pack non-agg)
+    {
+        std::vector<int> pm(16, 512);
+        pm.push_back(108);
+        const auto wins = Engine::partition_agg_windows(pm.data(), (int) pm.size(), 8192);
+        CHECK(wins.size() == 2);
+        CHECK(wins[0].p0 == 0 && wins[0].p1 == 16 && wins[0].tokens == 8192);
+        CHECK(wins[1].p0 == 16 && wins[1].p1 == 17 && wins[1].tokens == 108);
+    }
+
+    // 5. Pack exceeding max_window must still make forward progress (1 pack per window)
+    {
+        const int pm[] = {5000, 1000, 1000};
+        const auto wins = Engine::partition_agg_windows(pm, 3, 4096);
+        CHECK(wins.size() == 2);
+        CHECK(wins[0].p0 == 0 && wins[0].p1 == 1 && wins[0].tokens == 5000);
+        CHECK(wins[1].p0 == 1 && wins[1].p1 == 3 && wins[1].tokens == 2000);
+    }
+
+    // 6. should_agg_win_outer gating matrix
+    // all_cached=true: enabled for both single-window and multi-window when has_agg_win && has_defer_layer
+    CHECK(Engine::should_agg_win_outer(true, false, false, true, 1, true, true, true));
+    CHECK(Engine::should_agg_win_outer(true, false, false, true, 3, true, true, true));
+    // !all_cached: enabled ONLY for single-window (never re-stage cold experts across windows!)
+    CHECK(Engine::should_agg_win_outer(true, false, false, false, 1, true, true, true));
+    CHECK(!Engine::should_agg_win_outer(true, false, false, false, 2, true, true, true));
+    CHECK(!Engine::should_agg_win_outer(true, false, false, false, 4, true, true, true));
+    // Disabled when all windows are 1-pack (has_agg_win=false) or no layer can defer GR (non-Qwen4)
+    CHECK(!Engine::should_agg_win_outer(true, false, false, true, 2, false, true, true));
+    CHECK(!Engine::should_agg_win_outer(true, false, false, true, 1, false, true, true));
+    CHECK(!Engine::should_agg_win_outer(true, false, false, true, 2, true, false, true));
+    CHECK(!Engine::should_agg_win_outer(true, false, false, false, 1, true, false, true));
+    // Disabled when next_, pass_, !agg_base_ok, n_windows==0, or STRATA_METAL_AGG_DEFER_GR=0
+    CHECK(!Engine::should_agg_win_outer(true, true, false, true, 1, true, true, true));
+    CHECK(!Engine::should_agg_win_outer(true, false, true, true, 1, true, true, true));
+    CHECK(!Engine::should_agg_win_outer(false, false, false, true, 1, true, true, true));
+    CHECK(!Engine::should_agg_win_outer(true, false, false, true, 0, true, true, true));
+    CHECK(!Engine::should_agg_win_outer(true, false, false, true, 1, true, true, false));
+    CHECK(!Engine::should_agg_win_outer(true, false, false, true, 3, true, true, false));
+
+    // 7. STRATA_METAL_AGG_DEFER_GR env helper & STRATA_METAL_AUTOTUNE interaction
+    const char* prev = std::getenv("STRATA_METAL_AGG_DEFER_GR");
+    const bool had_prev = (prev != nullptr);
+    const std::string saved = had_prev ? std::string(prev) : std::string();
+
+    unsetenv("STRATA_METAL_AGG_DEFER_GR");
+    strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
+    CHECK(Engine::metal_agg_defer_gr_enabled());
+    strata::poly::metal_detail::set_metal_autotune_override_for_test(0);
+    CHECK(!Engine::metal_agg_defer_gr_enabled());
+
+    setenv("STRATA_METAL_AGG_DEFER_GR", "0", 1);
+    strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
+    CHECK(!Engine::metal_agg_defer_gr_enabled());
+
+    setenv("STRATA_METAL_AGG_DEFER_GR", "off", 1);
+    CHECK(!Engine::metal_agg_defer_gr_enabled());
+
+    setenv("STRATA_METAL_AGG_DEFER_GR", "1", 1);
+    strata::poly::metal_detail::set_metal_autotune_override_for_test(0);
+    CHECK(Engine::metal_agg_defer_gr_enabled());
+
+    setenv("STRATA_METAL_AGG_DEFER_GR", "on", 1);
+    CHECK(Engine::metal_agg_defer_gr_enabled());
+
+    strata::poly::metal_detail::set_metal_autotune_override_for_test(-1);
+    if (had_prev) setenv("STRATA_METAL_AGG_DEFER_GR", saved.c_str(), 1);
+    else unsetenv("STRATA_METAL_AGG_DEFER_GR");
+}
 #endif
 
 void test_poly_default_conversation_min_free_mib() {
@@ -270,6 +365,7 @@ int main() {
 #if defined(STRATA_GPU_METAL)
     test_parse_metal_bool_env();
     test_parse_metal_moe_agg_window_env();
+    test_agg_win_outer_gating();
 #endif
     if (g_fail != 0) {
         std::fprintf(stderr, "stage_fit_test: %d checks failed\n", g_fail);

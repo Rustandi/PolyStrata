@@ -98,6 +98,9 @@ void set_m5_decode_for_test(int mode) noexcept;
 /// Shared bounded scratch (<= 64 MiB) for Metal dequant / INT8 prefill paths.
 /// Calls strata::poly::invalidate_dense_i8_x_cache() whenever non-null memory is returned.
 void* dq_store_ensure(size_t bytes);
+/// Returns device pointer to FP16 [nr, nc] weights (cached in layer_dq_cache when active, else dq_store),
+/// passing F16 (type 1) weights through directly, or nullptr if unsupported / too large / alloc fails.
+const void* dq_to_half_cached(const void* w, int type, int64_t nr, int64_t nc, void* s);
 size_t dq_store_max_bytes() noexcept;
 /// Read-only diagnostics for DqStore geometric power-of-2 capacity and retired-slab bytes.
 size_t dq_store_cap_bytes() noexcept;
@@ -129,4 +132,5 @@ DqCacheStats dq_cache_stats();
 void dq_cache_reset_stats();
 void prewarm_gdn_mpp();
 void prewarm_qsa_mpp();
+void prewarm_gr_mpp();
 }

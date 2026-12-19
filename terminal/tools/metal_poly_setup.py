@@ -11,6 +11,7 @@ from tools.gguf_reader import GGUFFile
 
 Q8_FAMILIES = frozenset({"qwen36", "ornith", "tiel", "minicpmv", "qwen4", "inkling"})
 Q4_FAMILIES = frozenset({"inkling"})
+NVFP4_FAMILIES = frozenset({"qwen4", "qwen4-gsq", "qwen4-gsq-swift"})
 BASINKV_FAMILIES = frozenset({"qwen4", "qwen36", "ornith", "ornith122", "tiel", "clover"})
 GDN_FAMILIES = frozenset({"qwen4", "qwen36", "ornith", "ornith122", "tiel"})
 POLY_PROFILES = ("lossless", "fast", "off")
@@ -29,6 +30,10 @@ def is_small_mac_inkling(family, ram_gb) -> bool:
     return family == "inkling" and ram_gb is not None and 0 < ram_gb <= SMALL_MAC_INKLING_MAX_GB
 
 
+def normalize_poly_kv(kv):
+    return "nvfp4" if kv == "fp4" else kv
+
+
 def add_arguments(parser):
     parser.add_argument("--metal-optimize", action="store_true", default=None,
                         help="enable optimized strata-poly Metal kernels (default)")
@@ -36,8 +41,8 @@ def add_arguments(parser):
                         help="disable optimized strata-poly Metal kernels")
     parser.add_argument("--metal-memory", choices=("legacy", "balanced"), default=None,
                         help="strata-poly memory policy (default balanced); omitted keeps a saved setting")
-    parser.add_argument("--poly-kv", choices=("fp16", "q8_0", "q4_0"), default=None,
-                        help="strata-poly KV override; default Q8 for compatible Qwen35MoE/Qwen4 models and <=20 GB Inkling Macs, otherwise FP16 (q4_0 for Inkling 2)")
+    parser.add_argument("--poly-kv", choices=("fp16", "q8_0", "q4_0", "nvfp4", "fp4"), default=None,
+                        help="strata-poly KV override; default Q8 for compatible Qwen35MoE/Qwen4 models and <=20 GB Inkling Macs, otherwise FP16 (q4_0 for Inkling 2; nvfp4/fp4 for Qwen4)")
     parser.add_argument("--attn-requant", choices=("off", "q5_k", "q6_k", "q5_0", "q4_0", "iq4_nl"), default=None,
                         help="Inkling 2: requantize attention matrices at load (off disables)")
     parser.add_argument("--prompt-cache", type=int, default=None,
@@ -64,11 +69,13 @@ def validate(a, poly_families):
             "--metal-optimize, --no-metal-optimize, --metal-memory, --poly-kv, --attn-requant, "
             "--prompt-cache, --prompt-batch, --poly-profile and --no-draft require a strata-poly --family"
         )
-    kv = getattr(a, "poly_kv", None)
+    kv = normalize_poly_kv(getattr(a, "poly_kv", None))
     if kv == "q8_0" and a.family not in Q8_FAMILIES:
         raise ValueError("--poly-kv q8_0 requires qwen36, ornith, tiel, minicpmv (Qwen35MoE), qwen4 (Qwen4) or inkling")
     if kv == "q4_0" and a.family not in Q4_FAMILIES:
         raise ValueError("--poly-kv q4_0 requires inkling")
+    if kv == "nvfp4" and a.family not in NVFP4_FAMILIES:
+        raise ValueError("--poly-kv nvfp4 requires qwen4 (qwen4, qwen4-gsq or qwen4-gsq-swift)")
     if getattr(a, "attn_requant", None) is not None and a.family != "inkling":
         raise ValueError("--attn-requant requires inkling")
     prompt_cache = getattr(a, "prompt_cache", None)
@@ -126,18 +133,23 @@ def explicit_args(a) -> list[str]:
         ("prompt_batch", "--prompt-batch"),
     ):
         value = getattr(a, attr, None)
+        if attr == "poly_kv":
+            value = normalize_poly_kv(value)
         if value is not None:
             out.extend((flag, str(value)))
     return out
 
 
 def kv_header_error(headers, kv) -> str | None:
-    """Return an error reason when GGUF headers cannot support --kv q8_0/q4_0, else None."""
-    if kv not in ("q8_0", "q4_0"):
+    """Return an error reason when GGUF headers cannot support --kv q8_0/q4_0/nvfp4, else None."""
+    kv = normalize_poly_kv(kv)
+    if kv not in ("q8_0", "q4_0", "nvfp4"):
         return None
     if not headers:
         if kv == "q4_0":
             return "--kv q4_0 requires a verified Inkling 2 GGUF header (key_length=128, value_length=128, relative_length=16)"
+        if kv == "nvfp4":
+            return "--kv nvfp4 requires a verified Qwen4 (qwen4exp) GGUF header (head_dim multiple of 16 up to 256, GQA group size in [1, 16])"
         return "--kv q8_0 requires a verified Qwen35MoE, Qwen4 or Inkling 2 GGUF header"
     meta = headers[0].metadata
     arch = meta.get("general.architecture")
@@ -152,6 +164,14 @@ def kv_header_error(headers, kv) -> str | None:
         if arch in ("inkling2_loop", "inkling2") and key_len is not None and key_len % 32 == 0 and val_len == key_len:
             return None
         return "--kv q8_0 requires a verified Qwen35MoE, Qwen4 or Inkling 2 GGUF header (key_length == value_length, multiple of 32)"
+    if kv == "nvfp4":
+        n_kv = pos_int("attention.head_count_kv")
+        n_head = pos_int("attention.head_count")
+        if (arch == "qwen4exp" and key_len is not None and key_len <= 256 and key_len % 16 == 0 and
+                val_len == key_len and n_kv is not None and n_head is not None and
+                n_head % n_kv == 0 and 1 <= (n_head // n_kv) <= 16):
+            return None
+        return "--kv nvfp4 requires a verified Qwen4 (qwen4exp) GGUF header (key_length == value_length, multiple of 16 up to 256, GQA group size in [1, 16])"
     rel_len = pos_int("attention.relative_length")
     if arch in ("inkling2_loop", "inkling2") and key_len == 128 and val_len == 128 and rel_len == 16:
         return None
@@ -192,6 +212,8 @@ def apply_options(args, a, old, *, family=None, ram_gb=None, parallel=1):
                 value = default if prev_kv == written_kv else prev_kv
             else:
                 value = flag_value(previous, flag, default)
+        if attr == "poly_kv":
+            value = normalize_poly_kv(value)
         if value is not None:
             strip_flag(args, flag, takes_value=True)
             args.extend((flag, str(value)))
@@ -336,6 +358,7 @@ def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=
     if not count or nextn is None or nextn >= count or not heads or not dim or number("attention.value_length") != dim:
         result["reason"] = f"{label} KV geometry incomplete"
         return result
+    kv = normalize_poly_kv(kv)
     if kv == "auto":
         kv = "q8_0" if (arch == "qwen35moe" and dim % 32 == 0) else "fp16"
     result["kv_format"] = kv
@@ -346,11 +369,20 @@ def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=
     layers = range(base + int(enabled))
     attn = [i for i in layers if f"blk.{i}.attn_k.weight" in names]
     gdn = [i for i in layers if f"blk.{i}.attn_qkv.weight" in names or f"blk.{i}.attn_qkv_gate.weight" in names]
-    if len(attn) + len(gdn) != len(layers) or kv not in ("fp16", "q8_0") or (kv == "q8_0" and dim % 32):
+    n_head = number("attention.head_count")
+    nvfp4_ok = (arch == "qwen4exp" and dim <= 256 and dim % 16 == 0 and
+                n_head is not None and n_head > 0 and n_head % heads == 0 and 1 <= (n_head // heads) <= 16)
+    if (len(attn) + len(gdn) != len(layers) or kv not in ("fp16", "q8_0", "nvfp4")
+            or (kv == "q8_0" and dim % 32) or (kv == "nvfp4" and not nvfp4_ok)):
         result["reason"] = f"{label} layer or KV geometry incomplete"
         return result
     has_ple = "per_layer_token_embd.weight" in names
-    row = 2 * heads * (dim * 2 if kv == "fp16" else dim + (dim // 32) * 2)
+    if kv == "fp16":
+        row = 2 * heads * (dim * 2)
+    elif kv == "q8_0":
+        row = 2 * heads * (dim + (dim // 32) * 2)
+    else:
+        row = 2 * heads * (dim // 2 + dim // 16)
     initial = min(context, 4096) if memory == "balanced" else context
     result.update(kv_initial_bytes=len(attn) * row * initial * slots,
                   kv_max_bytes=len(attn) * row * context * slots,

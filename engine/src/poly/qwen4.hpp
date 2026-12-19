@@ -225,6 +225,8 @@ protected:
     bool supports_moe_agg() const override { return true; }
     int agg_tail_state_floats() const override { return hc_; }
     float* agg_tail_state_ptr() override { return gr_inj_ffn_; }
+    bool agg_can_defer_tail(int il) const override;
+    void agg_set_deferred_tail(bool active, const float* tail_state) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     bool can_defer_step(int il) const override;
@@ -662,6 +664,7 @@ private:
     bool ple_wait_needed_ = false;
     bool gr_deferred_write_ = false;
     bool gr_deferred_moe_combine_ = false;
+    const float* gr_deferred_inj_ptr_ = nullptr;
     int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair)
     bool all_layers_moe_combine_ok_ = false;
     PleWarmer ple_warmer_;
@@ -798,8 +801,8 @@ private:
     // planes live inside BasinKvPool so background selection across layers never aliases)
     float* basin_qsa_buf_ = nullptr;   ///< [max_context / min_idx_block] one QSA score per index block, device (st_ only)
     int basin_bscore_blocks_ = 0;
-    float* basin_qsa_probe_q_ = nullptr;       ///< [8, idx_heads_, idx_dim_] opt-in QSA-sparse BasinKV prefill probes
-    float* basin_qsa_probe_scores_ = nullptr;  ///< [8, max_qsa_blocks] opt-in QSA-sparse BasinKV prefill scores
+    float* basin_qsa_probe_q_ = nullptr;       ///< [8, idx_heads_, idx_dim_] QSA-sparse BasinKV prefill probes (Metal default-on)
+    float* basin_qsa_probe_scores_ = nullptr;  ///< [8, max_qsa_blocks] QSA-sparse BasinKV prefill scores (Metal default-on)
     int32_t* basin_qsa_sel_blks_ = nullptr;    ///< [basin_stage_rows_ / block_size] selected past block IDs (device)
     int basin_qsa_max_blocks_ = 0;
 

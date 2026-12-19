@@ -633,11 +633,36 @@ public:
     static bool compute_stage_uncached(int env_mode, bool has_nocache, bool is_unified_metal, bool all_cached,
                                        bool lock_experts, bool has_ram_pool, size_t outside_bytes,
                                        size_t ram_avail, size_t ram_headroom) noexcept;
+    static size_t compute_metal_cover_shrink_target(size_t held_bytes, size_t room, size_t peak,
+                                                    size_t min_cut, size_t budget_target) noexcept;
+    static bool parse_metal_basinkv_qsa_prefill_env(const char* raw);
+    static int compute_metal_agg_rr_cap(int base_rr_cap, int win_rows, int n_used,
+                                        uint64_t total_ram_bytes, size_t avail_bytes,
+                                        bool all_cached, size_t bytes_per_row) noexcept;
+    static int compute_metal_moe_i8_rr_cap(int wide_rr_cap, int base_rr_cap, size_t dq_max,
+                                           int64_t n_embd, int64_t n_ff_exp, int64_t gu_rows) noexcept;
+    static bool prefer_metal_agg_over_mpp(int all_tokens, uint64_t total_ram_bytes,
+                                          bool is_apple10, bool moe_mpp_explicit, bool autotune_on) noexcept;
+    static int effective_metal_agg_window(int configured_window, bool explicit_env, bool all_cached,
+                                          uint64_t total_ram_bytes, bool is_apple10, bool autotune_on) noexcept;
+    static int default_metal_moe_dq_min_rows(int configured_min_rows, bool explicit_env, bool all_cached,
+                                             uint64_t total_ram_bytes, bool is_apple10, bool autotune_on,
+                                             int win_tokens) noexcept;
 #if defined(STRATA_GPU_METAL)
     static uint64_t metal_system_ram_bytes();
     static bool parse_metal_bool_env(const char* raw, const char* name);
     static int parse_metal_moe_agg_window_env(const char* raw, uint64_t total_ram_bytes);
     static int parse_metal_moe_agg_window_env(const char* raw);
+    struct AggWindow {
+        int p0 = 0;
+        int p1 = 0;
+        int tokens = 0;
+    };
+    static bool metal_agg_defer_gr_enabled() noexcept;
+    static std::vector<AggWindow> partition_agg_windows(const int* pack_m, int n_packs, int max_window);
+    static bool should_agg_win_outer(bool agg_base_ok, bool has_next, bool has_pass, bool all_cached_now,
+                                     size_t n_windows, bool has_agg_win, bool has_defer_layer,
+                                     bool defer_gr_enabled) noexcept;
 #endif
     /// Optional hint from caller before a multi-chunk prompt read loop giving the total target prompt length,
     /// allowing sliding-window drafters (DFlash2/DMTP) to skip D2H/context work for tokens outside the final window.
@@ -1226,6 +1251,10 @@ protected:
     /// Per-token scratch floats preserved from layer_head() to layer_tail() across Phase B (e.g. Qwen4 gr_inj_ffn_).
     virtual int agg_tail_state_floats() const { return 0; }
     virtual float* agg_tail_state_ptr() { return nullptr; }
+    /// Whether window-outer moe_agg prefill may defer layer `il`'s layer_tail() into layer `il + 1`'s layer_head().
+    virtual bool agg_can_defer_tail(int /*il*/) const { return false; }
+    /// Arm or disarm a deferred layer_tail() residual write for the upcoming layer_head() call.
+    virtual void agg_set_deferred_tail(bool /*active*/, const float* /*tail_state*/) {}
     /// Where the staging buffer cannot be lent (ROCm on Linux), whether load() may size it to what the filled cache
     /// leaves out of a layer (trim_stage()) in place of a whole layer.
     virtual bool trims_stage() const { return false; }
@@ -1811,12 +1840,13 @@ protected:
     void metal_stage_clear_halves();
     void metal_stage_stop();
     static constexpr int kMaxAggWindow = 8192;
-    int agg_max_window() const noexcept { return metal_moe_agg_window_; }
+    int agg_max_window() const;
     void ensure_agg_buffers(int win_rows, int tail_floats);
     void ensure_agg_cpu_buffer(int win_rows);
+    void free_agg_work() noexcept;
     void free_agg_buffers() noexcept;
     size_t agg_buffers_bytes() const noexcept;
-    void moe_rows_agg(Layer& L, int il, int n, int next_moe_il);
+    void moe_rows_agg(Layer& L, int il, int n, int next_moe_il, int mid_tokens = 0);
 #endif
     // The pinned mirror (build_mirror()): the routed experts the card does not hold, in pinned host memory in a
     // card slot's layout.
@@ -2013,6 +2043,7 @@ protected:
     bool metal_predict_partial_cache() const;
     virtual std::optional<uint64_t> metal_host_available() const;
     virtual std::optional<uint64_t> metal_small_ram_host_avail() const;
+    std::optional<uint64_t> metal_host_avail_for_budget(size_t small_cap) const;
     virtual uint64_t metal_host_total_bytes() const;
     virtual size_t metal_current_allocated_bytes() const;
     size_t metal_host_reserve() const;
@@ -2723,8 +2754,10 @@ protected:
     metal_detail::OnlineTwoWayBandit sme_share_bandit_; ///< in-situ EMA bandit for SME_SHARE (0.0 vs 0.30) under SME_LONG
 #endif
     int metal_moe_agg_window_ = kMaxAggWindow;    ///< opt-in STRATA_METAL_MOE_AGG_WINDOW (default 8192; auto or 4096..32768 step 1024)
+    bool metal_moe_agg_window_explicit_ = false;  ///< true when STRATA_METAL_MOE_AGG_WINDOW was explicitly set in env
     size_t metal_stage_fit_cap_ = 0;              ///< balanced Metal arena/4 cap computed in fill_expert_cache() for --stage-fit
     // Whole-layer token-aggregated streaming MoE buffers (--moe-agg / STRATA_METAL_MOE_AGG=1), lazily allocated.
+    void* ev_agg_mid_ = nullptr;                  ///< midpoint event in Phase A to overlap CPU routing with GPU Phase A
     int agg_rows_ = 0;
     size_t agg_tab_bytes_ = 0;
     int agg_tail_floats_ = 0;
@@ -2739,6 +2772,16 @@ protected:
     int agg_cpu_rows_ = 0;
     float* agg_h_cpu_ = nullptr;
     float* agg_d_cpu_ = nullptr;
+    void* agg_work_ = nullptr;                    ///< headroom-gated wider scratch slab on >=32 GiB all-cached Macs
+    size_t agg_work_bytes_ = 0;
+    int agg_rr_cap_ = 0;
+    bool agg_work_tried_ = false;
+    float* agg_gu_ = nullptr;
+    float* agg_hx_ = nullptr;
+    float* agg_dx_ = nullptr;
+    void* agg_mq_ = nullptr;
+    void* agg_mq2_ = nullptr;
+    int32_t* agg_iota_ = nullptr;
     std::vector<int32_t> agg_ids_;
     std::vector<float> agg_wts_;
     std::vector<uint32_t> agg_tok_mark_;

@@ -22062,6 +22062,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_AGG_DEFER_GR",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 9470,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Window-outer Metal moe_rows_agg prefill with single-window h_res_buf_ sizing and cross-layer Qwen4 q4_gr_write + q4_gr_norm fusion (default follows STRATA_METAL_AUTOTUNE; =0 disables and rolls back to layer-outer moe_agg).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_AGG_MPP_TG",
    "backends": [
     "metal"
@@ -22283,7 +22316,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 2122,
+     "line": 2160,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22297,11 +22330,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:733"
+    "docs/MAC.md:733",
+    "docs/MAC.md:740"
    ],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Qwen4 BasinKV QSA prefill is off by default. Set 1 to select past blocks and keep the sink, local context and current pack.",
+   "note": "Qwen4 QSA-sparse BasinKV prefill is on by default on Metal when --basinkv --basinkv-qsa is active (100% exact up to 4,096 tokens; 16 GiB Apple M4 at 64.8K tokens: 244.3 -> 387.0 tok/s, 8,710 -> 8,343 MiB peak RAM, 0 swapouts, 3/3 needle recall). Set 0 (or off/false/no) to restore exact dense BasinKV prefill.",
    "retire_after": "",
    "retired_in": ""
   },

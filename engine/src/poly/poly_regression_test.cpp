@@ -1997,8 +1997,27 @@ int main() {
             expect(rejected, "NVFP4 KV: --basinkv + --kv nvfp4 rejected cleanly");
         }
 
+#if defined(STRATA_GPU_METAL)
+        // Metal supports Qwen4 --kv nvfp4 natively (verified by poly_qwen4_kv_nvfp4_parity).
         bool is_cuda_sm80 = false;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        {
+            Options o;
+            o.model = qwen4_path.string();
+            o.max_context = 64;
+            o.kv_format = KvFmt::kNvfp4;
+            bool opened = false;
+            try {
+                auto eng = Engine::open(o);
+                opened = eng && eng->kv_format() == (int) KvFmt::kNvfp4;
+            } catch (const std::exception&) {
+                opened = false;
+            }
+            expect(opened, "NVFP4 KV: Apple Silicon Metal opens Qwen4 --kv nvfp4 cleanly");
+        }
+        if (is_cuda_sm80) {
+#else
+        bool is_cuda_sm80 = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
         int dev = 0, major = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 8) {
@@ -2006,7 +2025,7 @@ int main() {
         }
 #endif
         if (!is_cuda_sm80) {
-            // Non-CUDA or pre-SM80 CUDA must also fail fast cleanly on Qwen4 --kv nvfp4.
+            // Non-CUDA/non-Metal (HIP/SYCL) or pre-SM80 CUDA must also fail fast cleanly on Qwen4 --kv nvfp4.
             Options o;
             o.model = qwen4_path.string();
             o.max_context = 64;
@@ -2019,6 +2038,7 @@ int main() {
             }
             expect(rejected, "NVFP4 KV: non-SM80 / non-CUDA backend fails fast cleanly");
         } else {
+#endif
             // 8a. fattn_nvfp4() SM80+ FP16 Tensor Core dense prefill parity vs FP64 across non-16-multiple lengths
             {
                 constexpr int kDim = 256, kHeads = 16, kKv = 2, kG = kHeads / kKv, kTotal = 77;

@@ -16,6 +16,7 @@ bool coop_k4();
 
 /// MoE MPP defaults on with optimized Apple10 autotuning and COOP_K4. Verify is opt-in.
 bool moe_mpp_enabled();
+bool moe_mpp_explicit();
 bool mpp_verify_enabled();
 
 /// Select dequantization only for eligible cached experts that cannot use the MPP path.

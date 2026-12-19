@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (474)
+## Switches you can turn on (477)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -186,7 +186,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_MEGAKERNEL` | number | NVIDIA and AMD | - |
 | `STRATA_MEMORY_LIMIT_MIB` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_METAL_ARENA_GB` | number | Mac | [MAC.md](MAC.md) |
-| `STRATA_METAL_BASINKV_QSA_PREFILL` | on / off | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_BATCH_DF2_K` | number | Mac | - |
 | `STRATA_METAL_BELL_CHUNK` | number | Mac | - |
 | `STRATA_METAL_BELL_FORCE` | on / off | Mac | [inkling.md](models/inkling.md) |
 | `STRATA_METAL_CONTIG` | number | Mac | [MAC.md](MAC.md) |
@@ -195,6 +195,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_DF2_ZERO_BLIT` | on / off | Mac | - |
 | `STRATA_METAL_EXP_CACHE_GB` | number | NVIDIA and AMD | - |
 | `STRATA_METAL_FAST_MATH` | text | Mac | - |
+| `STRATA_METAL_FLASH_NO_MPP` | on / off | Mac | - |
 | `STRATA_METAL_GPU_EMBED` | on / off | Mac | - |
 | `STRATA_METAL_GYRO_TILES` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_HOST_RESERVE_MIB` | number | Mac | - |
@@ -204,6 +205,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_LEAVE_SHARE` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_LIN_MIXED` | on / off | Mac | - |
 | `STRATA_METAL_M5_DECODE` | on / off | Mac | - |
+| `STRATA_METAL_MM_BACKEND` | text | Mac | - |
 | `STRATA_METAL_MM_INDEXED` | on / off | Mac | - |
 | `STRATA_METAL_MOE_DQ_MIN_ROWS` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MOE_I8` | on / off | Mac | [MAC.md](MAC.md) |
@@ -220,6 +222,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_PROMPT_CHUNK` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT_EXPERTS` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_Q8_FAST_MODE` | number | Mac | - |
+| `STRATA_METAL_SLAB_MIB` | number | Mac | - |
 | `STRATA_METAL_SME_LONG` | text | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_STAGERS` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_STAGE_SORT` | text | Mac | [MAC.md](MAC.md) |
@@ -492,7 +495,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (259)
+## Switches that go back to earlier behaviour (266)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -547,7 +550,9 @@ version made it the default.
 | `STRATA_KEEP_MAPPING` | on / off | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_KV_HOST_DMA` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md), [README.md](bench-results/2026-12-01-community-rx-7900-xtx-flash-next-ista-mtp/README.md), [README.md](bench-results/2026-12-05-community-rx-7900-xtx-flash-next-coder-uncensored-mtp/README.md) |
 | `STRATA_MEM_CREDIT_INACTIVE` | text | NVIDIA and AMD | v0.2.16 | - |
+| `STRATA_METAL_AGG_MPP_TG` | on / off | Mac | - | - |
 | `STRATA_METAL_AUTOTUNE` | text | Mac | - | [MAC.md](MAC.md) |
+| `STRATA_METAL_BASINKV_QSA_PREFILL` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_BELL` | on / off | Mac | - | - |
 | `STRATA_METAL_DEDUP_256` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_DENSE_I8_XCACHE` | text | Mac | - | [MAC.md](MAC.md) |
@@ -556,13 +561,16 @@ version made it the default.
 | `STRATA_METAL_DQ_CACHE_I8` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_FAST_CTRL` | on / off | Mac | - | - |
 | `STRATA_METAL_FAST_GEMV` | on / off | Mac | - | - |
+| `STRATA_METAL_FLASH256_FAST` | text | Mac | - | - |
 | `STRATA_METAL_FULL_SNAPS` | on / off | Mac | - | - |
 | `STRATA_METAL_FUSED_EPILOGUE` | on / off | Mac | - | - |
 | `STRATA_METAL_FUSED_GU_SITU` | on / off | Mac | - | - |
 | `STRATA_METAL_FUSED_OUT_HEAD` | on / off | Mac | - | - |
 | `STRATA_METAL_GDN_MPP` | on / off | Mac | - | - |
+| `STRATA_METAL_GDN_STRIDED` | on / off | Mac | - | - |
 | `STRATA_METAL_GEMM64` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_GEMM_AUTO_TILE` | on / off | Mac | - | [MAC.md](MAC.md) |
+| `STRATA_METAL_GEMM_SPLITK` | on / off | Mac | - | - |
 | `STRATA_METAL_GPU_PLE` | on / off | Mac | - | - |
 | `STRATA_METAL_GR_FUSED` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_GR_V2` | on / off | Mac | - | - |
@@ -628,6 +636,8 @@ version made it the default.
 | `STRATA_POLY_ASYNC_RETURN` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_ASYNC_SWAP` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_AUTO_PROFILE` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_POLY_BATCH_DF2` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_POLY_BATCH_FIXED_GRAPH` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_BATCH_KV_F16` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_BELL` | on / off | NVIDIA and AMD, Mac | - | [inkling.md](models/inkling.md) |
 | `STRATA_POLY_BELL_MULTI` | on / off | NVIDIA and AMD, Mac | - | [inkling.md](models/inkling.md) |

@@ -67,6 +67,7 @@ def main() -> int:
         "STRATA_METAL_TEST_GPU_CORES",
         "STRATA_METAL_MOE_MPP",
         "STRATA_METAL_MOE_AGG",
+        "STRATA_METAL_AGG_DEFER_GR",
         "STRATA_METAL_STAGE_FIT",
         "STRATA_METAL_ZERO_COPY_RES",
         "STRATA_METAL_MM_INDEXED",
@@ -960,6 +961,146 @@ def main() -> int:
         g_bs_dq0 = run_bandit_serve({"STRATA_METAL_MOE_DQ_MIN_ROWS": "0"})
         g_bs_auto = run_bandit_serve({})
         assert g_bs_auto == g_bs_dq0, (g_bs_auto, g_bs_dq0)
+
+        # (3e) Window-outer moe_rows_agg + cross-layer Qwen4 GR write+norm deferral (STRATA_METAL_AGG_DEFER_GR):
+        #      Bit-exact match vs STRATA_METAL_AGG_DEFER_GR=0 across single-window, multi-window (2 agg windows and
+        #      agg + 1-pack tail window), and draft (--window 4), with q4_gr_write_kernel dispatches strictly reduced.
+        t_dg0, o_dg0, prof_dg0 = run_ac_cli(
+            q4_gguf, ["--metal-memory", "balanced", "--moe-agg"],
+            {**ac_opt_env, "STRATA_METAL_AGG_DEFER_GR": "0"}, prof_label="ac512_dg0",
+        )
+        t_dg1, o_dg1, prof_dg1 = run_ac_cli(
+            q4_gguf, ["--metal-memory", "balanced", "--moe-agg"],
+            {**ac_opt_env, "STRATA_METAL_AGG_DEFER_GR": "1"}, prof_label="ac512_dg1",
+        )
+        assert o_dg1 == o_dg0 and t_dg1 == t_dg0, (o_dg1, o_dg0, t_dg1, t_dg0)
+        gr_w0 = prof_dg0.get("q4_gr_write_kernel", 0)
+        gr_w1 = prof_dg1.get("q4_gr_write_kernel", 0)
+        assert gr_w0 > 0 and gr_w1 < gr_w0, (
+            f"expected STRATA_METAL_AGG_DEFER_GR=1 to cut q4_gr_write_kernel dispatches: dg0={gr_w0} dg1={gr_w1}",
+            prof_dg0, prof_dg1,
+        )
+        gr_fused_norm = (
+            prof_dg1.get("q4_gr_norm_half_vec4_1_1", 0) + prof_dg1.get("q4_gr_norm_half_vec4_1_0", 0)
+        )
+        assert gr_fused_norm > 0, ("expected q4_gr_norm_half_vec4_1_* under AGG_DEFER_GR=1", prof_dg1)
+
+        def run_mw_cli(model_path: str, n_toks: int, with_draft: bool, defer_gr: str, label: str,
+                       extra_env: dict[str, str] | None = None, extra_args: list[str] | None = None,
+                       prompt_batch: int = 512):
+            toks = ",".join(str((i * 7 + 3) % 240 + 1) for i in range(n_toks))
+            prof_json = Path(td) / f"prof_mw_{label}.json"
+            env = dict(all_cached_env)
+            env.update({
+                "STRATA_METAL_MOE_AGG_WINDOW": "4096",
+                "STRATA_METAL_AGG_DEFER_GR": defer_gr,
+                "STRATA_METAL_PROF": "1",
+                "STRATA_METAL_PROF_JSON": str(prof_json),
+            })
+            if extra_env:
+                env.update(extra_env)
+            cmd = [
+                exe, "--model", model_path, "--tokens", toks, "--max-new", "4", "--max-context", "6144",
+                "--metal-memory", "balanced", "--prompt-batch", str(prompt_batch), "--threads", "2", "--top-probs", "3",
+                "--moe-agg",
+                *(["--window", "4"] if with_draft else ["--no-draft"]),
+                *(extra_args or []),
+            ]
+            r = subprocess.run(cmd, text=True, capture_output=True, env=env, timeout=120)
+            assert r.returncode == 0, f"cmd={cmd}\nstderr={r.stderr}"
+            tops = [l for l in r.stderr.splitlines() if l.startswith("top ")]
+            prof_data = json.loads(prof_json.read_text(encoding="utf-8"))
+            prof_k = {k["name"]: int(k["dispatches"]) for k in prof_data.get("kernels", [])}
+            return tops, r.stdout.strip(), prof_k
+
+        # Qwen4 all_cached multi-window (5120 -> 2 agg windows 4096+1023; 4608 -> agg 4096 + 1-pack tail 511)
+        t_mw0, o_mw0, p_mw0 = run_mw_cli(q4_gguf, 5120, False, "0", "q4_5120_dg0")
+        t_mw1, o_mw1, p_mw1 = run_mw_cli(q4_gguf, 5120, False, "1", "q4_5120_dg1")
+        assert o_mw1 == o_mw0 and t_mw1 == t_mw0, (o_mw1, o_mw0, t_mw1, t_mw0)
+        assert p_mw1.get("q4_gr_write_kernel", 0) < p_mw0.get("q4_gr_write_kernel", 0), (p_mw0, p_mw1)
+        t_mw_t0, o_mw_t0, _ = run_mw_cli(q4_gguf, 4608, False, "0", "q4_4608_dg0")
+        t_mw_t1, o_mw_t1, _ = run_mw_cli(q4_gguf, 4608, False, "1", "q4_4608_dg1")
+        assert o_mw_t1 == o_mw_t0 and t_mw_t1 == t_mw_t0, (o_mw_t1, o_mw_t0, t_mw_t1, t_mw_t0)
+
+        # Short tail pack m=15 (< kStageRows):
+        #  - 4112 tokens (read 4111 = 8*512 + 15): Window 0 agg 4096 + Window 1 1-pack non-agg tail m=15
+        #  - 4624 tokens (read 4623 = 8*512 + 512 + 15): Window 1 2-pack agg with deferred short tail m=15
+        t_st1_0, o_st1_0, _ = run_mw_cli(q4_gguf, 4112, False, "0", "q4_4112_dg0")
+        t_st1_1, o_st1_1, _ = run_mw_cli(q4_gguf, 4112, False, "1", "q4_4112_dg1")
+        assert o_st1_1 == o_st1_0 and t_st1_1 == t_st1_0, (o_st1_1, o_st1_0, t_st1_1, t_st1_0)
+        t_st2_0, o_st2_0, p_st2_0 = run_mw_cli(q4_gguf, 4624, False, "0", "q4_4624_dg0")
+        t_st2_1, o_st2_1, p_st2_1 = run_mw_cli(q4_gguf, 4624, False, "1", "q4_4624_dg1")
+        assert o_st2_1 == o_st2_0 and t_st2_1 == t_st2_0, (o_st2_1, o_st2_0, t_st2_1, t_st2_0)
+        assert p_st2_1.get("q4_gr_write_kernel", 0) < p_st2_0.get("q4_gr_write_kernel", 0), (p_st2_0, p_st2_1)
+
+        # !all_cached() gating (STRATA_GPU_EXPERTS=1, STRATA_FREEZE_EXPERTS=1):
+        #  - single-window (1024 tokens <= 4096): defers GR writes, bit-exact
+        #  - multi-window (5120 tokens > 4096): stays layer-outer (q4_gr_write_kernel unchanged), bit-exact
+        pc_env = {"STRATA_GPU_EXPERTS": "1", "STRATA_FREEZE_EXPERTS": "1"}
+        t_pcs0, o_pcs0, p_pcs0 = run_mw_cli(
+            q4_gguf, 1024, False, "0", "q4_pc1024_dg0", extra_env=pc_env, extra_args=["--stage-ahead", "32"],
+            prompt_batch=256,
+        )
+        t_pcs1, o_pcs1, p_pcs1 = run_mw_cli(
+            q4_gguf, 1024, False, "1", "q4_pc1024_dg1", extra_env=pc_env, extra_args=["--stage-ahead", "32"],
+            prompt_batch=256,
+        )
+        assert o_pcs1 == o_pcs0 and t_pcs1 == t_pcs0, (o_pcs1, o_pcs0, t_pcs1, t_pcs0)
+        assert p_pcs0.get("q4_gr_write_kernel", 0) > 0 and (
+            p_pcs1.get("q4_gr_write_kernel", 0) < p_pcs0.get("q4_gr_write_kernel", 0)
+        ), (p_pcs0, p_pcs1)
+
+        t_pcm0, o_pcm0, p_pcm0 = run_mw_cli(
+            q4_gguf, 5120, False, "0", "q4_pc5120_dg0", extra_env=pc_env, extra_args=["--stage-ahead", "32"],
+        )
+        t_pcm1, o_pcm1, p_pcm1 = run_mw_cli(
+            q4_gguf, 5120, False, "1", "q4_pc5120_dg1", extra_env=pc_env, extra_args=["--stage-ahead", "32"],
+        )
+        assert o_pcm1 == o_pcm0 and t_pcm1 == t_pcm0, (o_pcm1, o_pcm0, t_pcm1, t_pcm0)
+        assert p_pcm0.get("q4_gr_write_kernel", 0) > 0 and (
+            p_pcm1.get("q4_gr_write_kernel", 0) == p_pcm0.get("q4_gr_write_kernel", 0)
+        ), ("!all_cached multi-window unexpectedly entered window-outer deferral", p_pcm0, p_pcm1)
+
+        # Multi-window --serve checkpoint in Window 0 (2048) and Window 1 (4608) + RESUME parity
+        mw_base_toks = [str((i * 7 + 3) % 240 + 1) for i in range(5120)]
+        mw_prompt_a = ",".join(mw_base_toks)
+        mw_prompt_b = ",".join(mw_base_toks[:2048] + [str((i * 11 + 5) % 240 + 1) for i in range(64)])
+        mw_prompt_c = ",".join(mw_base_toks[:4608] + [str((i * 13 + 7) % 240 + 1) for i in range(64)])
+
+        def run_mw_serve(defer_gr: str):
+            env = dict(all_cached_env)
+            env.update({
+                "STRATA_METAL_MOE_AGG_WINDOW": "4096",
+                "STRATA_METAL_AGG_DEFER_GR": defer_gr,
+            })
+            cmd = [
+                exe, "--model", q4_gguf, "--serve", "--metal-memory", "balanced", "--max-context", "6144",
+                "--prompt-batch", "512", "--threads", "2", "--no-draft", "--moe-agg",
+                "--conversation-cache-mib", "128", "--conversation-cache-min-tokens", "1",
+                "--conversation-cache-min-free-mib", "0",
+            ]
+            script = (
+                f"GEN 4 temperature=0 turn_at=2048 turn_at=4608 {mw_prompt_a}\n"
+                f"GEN 4 temperature=0 {mw_prompt_b}\n"
+                f"GEN 4 temperature=0 {mw_prompt_c}\n"
+                "QUIT\n"
+            )
+            r = subprocess.run(cmd, input=script, text=True, capture_output=True, env=env, timeout=180)
+            assert r.returncode == 0, (defer_gr, r.stderr)
+            lines = r.stdout.splitlines()
+            resumes = [l for l in lines if l.startswith("RESUME ")]
+            toks_out = [l for l in lines if l.startswith("T ")]
+            return resumes, toks_out
+
+        mw_res0, mw_tok0 = run_mw_serve("0")
+        mw_res1, mw_tok1 = run_mw_serve("1")
+        assert mw_res1 == mw_res0 and "RESUME 2048" in mw_res1 and "RESUME 4608" in mw_res1, (mw_res0, mw_res1)
+        assert mw_tok1 == mw_tok0 and len(mw_tok1) == 12, (mw_tok0, mw_tok1)
+
+        # Non-Qwen4 multi-window with draft enabled (--window 4) stays layer-outer & bit-exact
+        t_mwd0, o_mwd0, _ = run_mw_cli(qwen, 5120, True, "0", "q35_5120_draft_dg0")
+        t_mwd1, o_mwd1, _ = run_mw_cli(qwen, 5120, True, "1", "q35_5120_draft_dg1")
+        assert o_mwd1 == o_mwd0 and t_mwd1 == t_mwd0, (o_mwd1, o_mwd0, t_mwd1, t_mwd0)
 
     print("prefill_phase2_e2e_test: OK")
     return 0

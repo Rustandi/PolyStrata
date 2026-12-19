@@ -1469,6 +1469,96 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                              model_spec=model_spec, context=8192, parallel=1, headers=[bad_hdr])
         self.assertIsNone(P.flag_value(cfg_bad_hdr['args'], '--kv', None))
 
+    def test_qwen4_nvfp4_and_fp4_validation_headers_estimates_and_rerun(self):
+        def qwen4_hdr(*, dim=256, vdim=None, n_head=16, n_kv=2, draft=True):
+            meta = {
+                'general.architecture': 'qwen4exp',
+                'qwen4exp.block_count': 41 if draft else 40,
+                'qwen4exp.nextn_predict_layers': int(draft),
+                'qwen4exp.attention.head_count': n_head,
+                'qwen4exp.attention.head_count_kv': n_kv,
+                'qwen4exp.attention.key_length': dim,
+                'qwen4exp.attention.value_length': dim if vdim is None else vdim,
+                'qwen4exp.ssm.state_size': 128,
+                'qwen4exp.ssm.group_count': 16,
+                'qwen4exp.ssm.time_step_rank': 32,
+                'qwen4exp.ssm.inner_size': 4096,
+            }
+            names = [f'blk.{i}.attn_k.weight' if i % 4 == 3 or i == 40 else f'blk.{i}.attn_qkv_gate.weight'
+                     for i in range(41 if draft else 40)]
+            if draft:
+                names.append('blk.40.nextn.eh_proj.weight')
+            return SimpleNamespace(metadata=meta, tensors=[SimpleNamespace(name=n) for n in names])
+
+        # 1) CLI validation & normalization (fp4 -> nvfp4)
+        for fam in ('qwen4', 'qwen4-gsq', 'qwen4-gsq-swift'):
+            for kv in ('nvfp4', 'fp4'):
+                a = args('--family', fam, '--poly-kv', kv)
+                self.assertTrue(P.requested(a))
+                P.validate(a, M.MAC_POLY_FAMILIES)
+                self.assertEqual(P.explicit_args(a), ['--kv', 'nvfp4'])
+                cmd = []
+                P.apply_options(cmd, a, {}, family=fam)
+                self.assertEqual(P.flag_value(cmd, '--kv'), 'nvfp4')
+
+        # Hand-edited saved JSON with --kv fp4 normalizes to --kv nvfp4 on rerun
+        cmd_saved = []
+        P.apply_options(cmd_saved, args('--family', 'qwen4'), {'args': ['--kv', 'fp4']}, family='qwen4')
+        self.assertEqual(P.flag_value(cmd_saved, '--kv'), 'nvfp4')
+
+        # Non-Qwen4 families reject --poly-kv nvfp4 and fp4
+        for fam in ('qwen36', 'tiel', 'inkling', 'lfm25', 'qwen'):
+            for kv in ('nvfp4', 'fp4'):
+                with self.subTest(bad_family=fam, kv=kv):
+                    with self.assertRaises(ValueError):
+                        P.validate(args('--family', fam, '--poly-kv', kv), M.MAC_POLY_FAMILIES)
+
+        # 2) GGUF header checks
+        self.assertIsNone(P.kv_header_error([qwen4_hdr()], 'nvfp4'))
+        self.assertIsNone(P.kv_header_error([qwen4_hdr()], 'fp4'))
+        self.assertIsNone(P.kv_header_error([qwen4_hdr(dim=128, n_head=32, n_kv=2)], 'nvfp4'))
+        for bad_hdrs in (
+            [],
+            [header()],                                       # qwen35moe (non-Qwen4)
+            [inkling_header()],                               # inkling2_loop (non-Qwen4)
+            [qwen4_hdr(dim=512)],                             # dim > 256
+            [qwen4_hdr(dim=40)],                              # dim % 16 != 0
+            [qwen4_hdr(dim=256, vdim=128)],                   # value_length != key_length
+            [qwen4_hdr(n_head=34, n_kv=2)],                   # G = 17 > 16
+            [qwen4_hdr(n_head=15, n_kv=2)],                   # n_head % n_kv != 0
+        ):
+            self.assertIsNotNone(P.kv_header_error(bad_hdrs, 'nvfp4'))
+            self.assertIsNotNone(P.kv_header_error(bad_hdrs, 'fp4'))
+
+        # 3) Exact NVFP4 memory estimates (576 B/token/layer for n_kv=2, head_dim=256)
+        hdr = qwen4_hdr()
+        est = P.estimate([hdr], 32768, kv='nvfp4', memory='balanced', parallel=1, draft=True)
+        est_fp4 = P.estimate([hdr], 32768, kv='fp4', memory='balanced', parallel=1, draft=True)
+        self.assertEqual(est, est_fp4)
+        self.assertEqual(est['kv_format'], 'nvfp4')
+        self.assertIsNone(est['reason'])
+        self.assertEqual(est['attention_layers'], 11)
+        self.assertEqual(est['kv_max_bytes'], 11 * 576 * 32768)
+        self.assertEqual(est['kv_initial_bytes'], 11 * 576 * 4096)
+
+        est_par = P.estimate([hdr], 32768, kv='nvfp4', memory='legacy', parallel=2, draft=False)
+        self.assertEqual(est_par['attention_layers'], 10)
+        self.assertEqual(est_par['sequence_count'], 3)
+        self.assertEqual(est_par['kv_max_bytes'], 10 * 576 * 32768 * 3)
+        self.assertEqual(est_par['kv_initial_bytes'], est_par['kv_max_bytes'])
+
+        # Reject NVFP4 estimate on non-Qwen4 or invalid geometry
+        self.assertIsNone(P.estimate([header()], 8192, kv='nvfp4')['kv_max_bytes'])
+        self.assertIsNone(P.estimate([qwen4_hdr(dim=512)], 8192, kv='nvfp4')['kv_max_bytes'])
+
+        # recommend_poly_args uses exact NVFP4 kv_max_bytes directly (no 544/1024 fp16 rescaling)
+        plan = P.recommend_poly_args(
+            {'chip': 'Apple M4', 'ram_gb': 64.0, 'perf_cores': 4},
+            family='qwen4', model='UD-IQ2_XS',
+            model_spec=M.S.family_models('qwen4')['UD-IQ2_XS'],
+            context=32768, parallel=1, draft=True, estimate=est,
+        )
+        self.assertAlmostEqual(plan['kv_q8_max_gb'], round(est['kv_max_bytes'] / (1 << 30), 3), places=3)
 
 
 if __name__ == '__main__':

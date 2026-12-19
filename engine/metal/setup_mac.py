@@ -698,7 +698,7 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     kv_eff = P.flag_value(cfg["args"], "--kv")
     kv_err = P.kv_header_error(headers, kv_eff)
     if kv_err:
-        prev_kv = P.flag_value(prev_list, "--kv")
+        prev_kv = P.normalize_poly_kv(P.flag_value(prev_list, "--kv"))
         if getattr(a, "poly_kv", None) is not None or prev_kv == kv_eff:
             S.fail(kv_err)
         P.strip_flag(cfg["args"], "--kv", takes_value=True)

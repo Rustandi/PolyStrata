@@ -1,6 +1,6 @@
 // Metal 4 matmul2d QSA indexer scoring & Streaming Union-Token QSA attention for Apple10 (M5 Ultra).
-// 1) q4_qsa_score_mpp_32x64: direct cooperative-tensor ReLU accumulation (no sDot TG roundtrip)
-//    with full device-pos (`at != nullptr`) support for prefill (rows > 16).
+// 1) q4_qsa_score_mpp_{32x64,64x64_f16k} + q4_qsa_pack_k: direct cooperative-tensor ReLU accumulation
+//    (no sDot TG roundtrip) with full device-pos (`at != nullptr`) support and packed FP16 k_pool_h for prefill.
 // 2) q4_qsa_pack_q: packs float Q[rows, n_kv, G, 256] -> contiguous half Q_h[n_kv, rows_pad8, 8, 256] half,
 //    freeing 16 KiB of threadgroup memory so attend runs FULL 256-dim matmul2d(kQR,32,256) & matmul2d(kQR,256,32)
 //    with register-prefetched software pipelining.
@@ -141,6 +141,139 @@ template [[host_name("q4_qsa_score_mpp_32x64")]]
 kernel decltype(q4_qsa_score_mpp_kernel<32, 64, 4>) q4_qsa_score_mpp_kernel<32, 64, 4>;
 template [[host_name("q4_qsa_score_mpp_16x32")]]
 kernel decltype(q4_qsa_score_mpp_kernel<16, 32, 2>) q4_qsa_score_mpp_kernel<16, 32, 2>;
+
+// Pack k_pool[max_blocks, 128] float -> contiguous k_pool_h[blocks_pad64, 128] half once per score call.
+// Zero-pads b >= min(max_blocks, nv_max) so tK never reads OOB or unwritten future causal slots.
+// Grid: {ceil(blocks_pad64 / 64), 1, 1}, Threads: 256.
+kernel void q4_qsa_pack_k(constant Q4Args& a [[buffer(0)]],
+                          uint group [[threadgroup_position_in_grid]],
+                          ushort tid [[thread_index_in_threadgroup]]) {
+    const int max_blocks = a.n[1];
+    const int idx_block = a.n[4];
+    const int rows = a.n[5];
+    const int blocks_pad64 = a.n[6];
+    const int b0 = int(group) * 64;
+    if (b0 >= blocks_pad64) return;
+
+    device const long* at = static_cast<device const long*>(a.p[3]);
+    const long base_pos = at ? at[0] : a.pos;
+    const long nv_max = (base_pos + long(rows - 1) + 1l) / long(idx_block);
+    if (long(b0) >= nv_max) return;
+
+    device const float* k_pool = static_cast<device const float*>(a.p[1]);
+    device half* k_pool_h = static_cast<device half*>(a.p[4]);
+    for (int idx4 = int(tid); idx4 < 64 * 32; idx4 += 256) {
+        const int b_loc = idx4 >> 5;
+        const int d4 = idx4 & 31;
+        const int b = b0 + b_loc;
+        half4 kh = half4(0.0h);
+        if (b < max_blocks && long(b) < nv_max) {
+            const float4 kv = *reinterpret_cast<device const float4*>(k_pool + ulong(b) * 128ul + ulong(d4 * 4));
+            kh = half4(clamp(kv, float4(-kQsaHalfMax), float4(kQsaHalfMax)));
+        }
+        *reinterpret_cast<device half4*>(k_pool_h + ulong(b) * 128ul + ulong(d4 * 4)) = kh;
+    }
+}
+
+// 64x64 8-SG Metal 4 matmul2d QSA indexer scoring reading pre-packed device half k_pool_h directly
+// (0 TG memory for sK, 16 KiB sQ, avoids redundant FP32 k_pool DRAM reloads across t0 row tiles).
+// Grid: {ceil(max_blocks / 64), ceil(rows / 64), 1}, Threads: 256.
+kernel void q4_qsa_score_mpp_64x64_f16k(constant Q4Args& a [[buffer(0)]],
+                                        uint2 group [[threadgroup_position_in_grid]],
+                                        ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int TM = 64;
+    constexpr int TN = 64;
+    constexpr int SG = 8;
+    constexpr int NTH = SG * 32;
+    threadgroup half sQ[TM * 128];  // 16,384 B
+
+    const int score_stride = a.n[0];
+    const int max_blocks = a.n[1];
+    const int idx_heads = a.n[2];
+    const int idx_block = a.n[4];
+    const int rows = a.n[5];
+
+    const int b0 = int(group.x) * TN;
+    const int t0 = int(group.y) * TM;
+    if (b0 >= max_blocks || t0 >= rows) return;
+
+    device const long* at = static_cast<device const long*>(a.p[3]);
+    const long base_pos = at ? at[0] : a.pos;
+    device float* score = static_cast<device float*>(a.p[2]);
+
+    const int t_last = min(t0 + TM, rows) - 1;
+    const long nv_max = (base_pos + long(t_last) + 1l) / long(idx_block);
+
+    if (long(b0) >= nv_max) {
+        for (int idx = int(tid); idx < TM * TN; idx += NTH) {
+            const int r = idx >> 6;
+            const int c = idx & 63;
+            const int t = t0 + r;
+            const int b = b0 + c;
+            if (t < rows && b < max_blocks) {
+                score[ulong(t) * ulong(score_stride) + ulong(b)] = -INFINITY;
+            }
+        }
+        return;
+    }
+
+    device const float* q_ptr = static_cast<device const float*>(a.p[0]);
+    device half* k_pool_h = static_cast<device half*>(a.p[4]);
+
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tQ(sQ, dextents<int32_t, 2>(128, TM));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tK(k_pool_h + ulong(b0) * 128ul, dextents<int32_t, 2>(128, TN));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, 128, false, true, false);
+    matmul2d<desc, execution_simdgroups<SG>> op;
+    auto cDot = op.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+    auto cTot = op.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+#pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cTot.get_capacity(); ++i) {
+        if (cTot.is_valid_element(i)) cTot[i] = 0.0f;
+    }
+
+    const ulong q_row_stride = ulong(idx_heads) * 128ul;
+    for (int h = 0; h < idx_heads; ++h) {
+        for (int idx4 = int(tid); idx4 < TM * 32; idx4 += NTH) {
+            const int t_loc = idx4 >> 5;
+            const int d4 = idx4 & 31;
+            const int t = t0 + t_loc;
+            half4 qh = half4(0.0h);
+            if (t < rows) {
+                const float4 qv = *reinterpret_cast<device const float4*>(
+                    q_ptr + ulong(t) * q_row_stride + ulong(h) * 128ul + ulong(d4 * 4));
+                qh = half4(clamp(qv, float4(-kQsaHalfMax), float4(kQsaHalfMax)));
+            }
+            *reinterpret_cast<threadgroup half4*>(sQ + idx4 * 4) = qh;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        op.run(tQ, tK, cDot);
+#pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cDot.get_capacity(); ++i) {
+            if (cDot.is_valid_element(i)) {
+                const float d = cDot[i];
+                if (d > 0.0f) cTot[i] += d;
+            }
+        }
+        if (h + 1 < idx_heads) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const float inv_sqrt_d = rsqrt(128.0f);
+#pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cTot.get_capacity(); ++i) {
+        if (cTot.is_valid_element(i)) {
+            const auto ids = cTot.get_multidimensional_index(i);
+            const int b = b0 + int(ids[0]);
+            const int t = t0 + int(ids[1]);
+            if (t < rows && b < max_blocks) {
+                const long nv = (base_pos + long(t) + 1l) / long(idx_block);
+                score[ulong(t) * ulong(score_stride) + ulong(b)] = (long(b) >= nv) ? -INFINITY : (cTot[i] * inv_sqrt_d);
+            }
+        }
+    }
+}
 
 // ---- 2. Pack Q[rows, n_kv, G, 256] float -> contiguous Q_h[n_kv, rows_pad8, 8, 256] half ----
 // Grid: {n_kv, ceil(rows / 8), 1}, Threads: 256.

@@ -987,10 +987,11 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
 
 
 class Qwen4Nvfp4KvTests(unittest.TestCase):
-    """Issue #577: --kv nvfp4 (and CLI alias fp4) for Qwen4 on NVIDIA CUDA SM80+."""
+    """Issue #577: --kv nvfp4 (and CLI alias fp4) for Qwen4 on NVIDIA CUDA SM80+ and Apple Silicon Metal."""
 
     GPU_SM86 = {"index": 0, "name": "RTX 3060 Laptop", "vram_gb": 6.0, "arch": "86", "driver": "580.0", "count": 1}
     GPU_SM75 = {"index": 0, "name": "RTX 2060 Super", "vram_gb": 8.0, "arch": "75", "driver": "580.0", "count": 1}
+    GPU_APPLE = {"index": 0, "name": "Apple Silicon", "vram_gb": 16.0, "arch": None, "driver": "Metal", "count": 1}
 
     def _base_args(self, t: Path, **overrides) -> argparse.Namespace:
         return InstallQwen4OnStrataPoly._base_args(self, t, **overrides)
@@ -1011,7 +1012,11 @@ class Qwen4Nvfp4KvTests(unittest.TestCase):
                 self.assertFalse(setup.poly_kv_card(kv, self.GPU_SM86, hip=True))
         with mock.patch.object(setup.sys, "platform", "darwin"):
             for kv in ("nvfp4", "fp4"):
-                self.assertFalse(setup.poly_kv_card(kv, self.GPU_SM86, hip=False))
+                self.assertTrue(setup.poly_kv_card(kv, self.GPU_APPLE, hip=False))
+                self.assertTrue(setup.poly_kv_card(kv, {}, hip=False))
+                self.assertFalse(setup.poly_kv_card(kv, self.GPU_APPLE, hip=True))
+                self.assertFalse(setup.poly_kv_card(kv, self.GPU_SM86, hip=True))
+            self.assertFalse(setup.poly_kv_card("fp8", self.GPU_SM86, hip=False))
 
     def test_qwen4_accepts_nvfp4_and_fp4_on_sm86_and_roundtrips(self):
         with mock.patch.object(setup.sys, "platform", "linux"):
@@ -1063,12 +1068,24 @@ class Qwen4Nvfp4KvTests(unittest.TestCase):
             cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
             self.assertNotIn("--kv", cfg["args"])
 
-    def test_qwen4_warns_and_keeps_fp16_on_sm75_hip_and_metal(self):
+    def test_qwen4_accepts_nvfp4_and_fp4_on_metal(self):
+        with mock.patch.object(setup.sys, "platform", "darwin"):
+            for cli_kv in ("nvfp4", "fp4"):
+                with self.subTest(kv=cli_kv), tempfile.TemporaryDirectory() as tmp:
+                    t = Path(tmp)
+                    a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", kv=cli_kv)
+                    rc, out, _, _, _ = self._run_install(t, a, gpu=self.GPU_APPLE, hip=False)
+                    self.assertEqual(rc, 0, out)
+                    self.assertNotIn("keeping fp16", out)
+                    cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
+                    self.assertIn("--kv", cfg["args"])
+                    self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "nvfp4")
+
+    def test_qwen4_warns_and_keeps_fp16_on_sm75_and_hip(self):
         cases = [
             ("sm75_nvfp4", "linux", self.GPU_SM75, False, "nvfp4"),
             ("sm75_fp4", "linux", self.GPU_SM75, False, "fp4"),
             ("hip_nvfp4", "linux", GPU_AMD, True, "nvfp4"),
-            ("metal_nvfp4", "darwin", self.GPU_SM86, False, "nvfp4"),
         ]
         for label, plat, gpu, hip, cli_kv in cases:
             with self.subTest(label=label), mock.patch.object(setup.sys, "platform", plat), \

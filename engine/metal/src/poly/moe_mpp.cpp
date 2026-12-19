@@ -581,6 +581,11 @@ bool run_moe_mpp_chunk(const void* const* table, int gu_type, int d_type,
     return true;
 }
 
+int moe_mpp_env_mode() noexcept {
+    static const int env = parse_optional_bool_env("STRATA_METAL_MOE_MPP");
+    return env;
+}
+
 }  // namespace
 
 bool coop_k4() {
@@ -593,9 +598,14 @@ bool moe_mpp_enabled() {
     if (mm_backend() != MmBackend::Metal4Mpp) return false;
     const int ov = g_override_moe_mpp.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const int env = parse_optional_bool_env("STRATA_METAL_MOE_MPP");
+    const int env = moe_mpp_env_mode();
     if (env >= 0) return env != 0;
     return auto_moe_mpp(hw_topo(), gpu::metal::optimize()) && coop_k4();
+}
+
+bool moe_mpp_explicit() {
+    if (g_override_moe_mpp.load(std::memory_order_relaxed) >= 0) return true;
+    return moe_mpp_env_mode() >= 0;
 }
 
 OnlineBanditPick pick_moe_dq(OnlineTwoWayBandit& tuner, int gu_type, int d_type, int experts, int embd, int ff) {
