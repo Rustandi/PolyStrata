@@ -11,7 +11,7 @@
 
 namespace strata::poly {
 
-class Flint final : public Engine {
+class Flint : public Engine {
 public:
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
@@ -38,7 +38,6 @@ protected:
     int head_key(int il, int n) const override;
     bool batch_heads() const override { return true; }
 
-private:
     /// A layer's weights beside the ones every architecture has (Layer), and its caches.
     struct Block {
         bool swa = false;    ///< attends a sliding window; its caches are rings
@@ -55,6 +54,8 @@ private:
         Dev probs_b_dev;
     };
 
+    void load_projections(int il, bool sinks);
+    void attend_cache(Block& B, int64_t pos, int n);
     void attn(Block& B, int64_t pos, int n);
     void attn_rows(Block& B, int n);
     void store(const float* x, const Block& B, int64_t pos, int n, bool value);

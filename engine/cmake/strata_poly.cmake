@@ -1075,6 +1075,17 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_test(NAME split_elastic_test COMMAND split_elastic_test)
     set_tests_properties(split_elastic_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
+
+  # Every CUDA executable linking the model factory in engine.cpp.
+  if(STRATA_ENABLE_CUDA)
+    foreach(_tgt strata-poly poly_gdn_mma_state_test poly_draft_race_test poly_layer_split_picks_test
+                 poly_logits_dump poly_regression_test split_elastic_test)
+      if(TARGET ${_tgt})
+        target_sources(${_tgt} PRIVATE src/poly/muse_glimmer.cpp)
+        target_compile_definitions(${_tgt} PRIVATE STRATA_POLY_MUSE_GLIMMER=1)
+      endif()
+    endforeach()
+  endif()
 endif()
 # W1-D WIN_DIRECT
 add_library(strata_poly_win_direct STATIC src/poly/win_direct_io.cpp)

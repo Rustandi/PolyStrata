@@ -73,14 +73,13 @@ void Flint::load_geometry() {
     half_sum_guard_ = true;
 }
 
-void Flint::load_layer(int il) {
+void Flint::load_projections(int il, bool sinks) {
     Layer& L = layers_[(size_t) il];
     Block& B = blocks_[(size_t) il];
     auto f32 = [&](const char* n, int64_t a, int64_t b = 1) { return upload(tensor(il, n), blk(il, n), a, b, kF32); };
     auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, kAnyMat); };
 
     B.swa = of_layer(*meta_in(*gg_, "attention.sliding_window_pattern"), il) != 0;
-    B.rope = of_layer(*meta_in(*gg_, "attention.rope_pattern"), il) != 0;
     L.attn_norm = f32("attn_norm.weight", n_embd_);
     L.ffn_norm = f32("ffn_norm.weight", n_embd_);
     L.fixed = true;   // the attention's launches read the position on the card when they are recorded
@@ -89,14 +88,20 @@ void Flint::load_layer(int il) {
     B.wv = mat("attn_v.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
     B.q_norm = f32("attn_q_norm.weight", head_dim_);
     B.k_norm = f32("attn_k_norm.weight", head_dim_);
-    B.sinks = f32("attn_sinks.weight", n_head_);
+    if (sinks) B.sinks = f32("attn_sinks.weight", n_head_);
     B.wo = mat("attn_output.weight", (int64_t) n_head_ * head_dim_, n_embd_);
     if (il < n_dense_) {
         B.ffn_gate = mat("ffn_gate.weight", n_embd_, n_ff_);
         B.ffn_up = mat("ffn_up.weight", n_embd_, n_ff_);
         B.ffn_down = mat("ffn_down.weight", n_ff_, n_embd_);
-        return;
     }
+}
+
+void Flint::load_layer(int il) {
+    Block& B = blocks_[(size_t) il];
+    B.rope = of_layer(*meta_in(*gg_, "attention.rope_pattern"), il) != 0;
+    load_projections(il, true);
+    if (il < n_dense_) return;
     load_moe(il, true);
     B.probs_b.assign((size_t) n_expert_, 0.f);
     if (const TensorInfo* b = tensor(il, "exp_probs_b.bias")) {   // llama.cpp reads it when the file has it
@@ -373,6 +378,12 @@ void Flint::attn(Block& B, int64_t pos, int n) {
     lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
     head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot, theta_scale_, pos, n, rms_eps_, st_,
                    nullptr, nullptr, 1, at ? at + 1 : nullptr);
+    attend_cache(B, pos, n);
+    lin(B.wo, att_, ao_, n);
+}
+
+void Flint::attend_cache(Block& B, int64_t pos, int n) {
+    const long long* at = recording_ ? at_ : nullptr;
     store(k_, B, pos, n, false);
     store(v_, B, pos, n, true);
     const float scale = 1.f / std::sqrt((float) head_dim_);
@@ -392,7 +403,6 @@ void Flint::attn(Block& B, int64_t pos, int n) {
         attend(q_, q8 ? nullptr : B.keys, q8 ? nullptr : B.vals, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_,
                scale, st_, window, ring, false, at,
                !at ? 0 : B.swa ? std::min(window_ + n - 1, opt_.max_context) : room(n), score_n_, kq, vq, fp(B.sinks));
-    lin(B.wo, att_, ao_, n);
 }
 
 // step()'s rows, each of its own sequence: the products for all of them at once, and a row at a time the turn (it
