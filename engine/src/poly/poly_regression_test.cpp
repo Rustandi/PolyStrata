@@ -15,7 +15,10 @@
 #include "inkling2_bell_test.hpp"
 #include "fattn.hpp"
 #if defined(STRATA_POLY_MUSE_GLIMMER)
+#include "dflash_glimmer.hpp"
 #include "muse_glimmer.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#include "wide_mmvq.hpp"
 #endif
 #include "qwen4.hpp"
 #include "qwen4_kernels.hpp"
@@ -6209,6 +6212,316 @@ int main() {
         cudaFree(d_vf16); cudaFree(d_kf16); cudaFree(d_score); cudaFree(d_out); cudaFree(d_q);
         cudaFree(d_vsrc); cudaFree(d_ksrc);
         cudaStreamDestroy(st);
+    }
+
+    // 23. Muse Glimmer native DFlash-2 drafter: validation, wrong-model rejection,
+    //     insufficient-VRAM rejection, resident vs 16 GiB streaming parity, n_emit=7 prefix
+    //     parity (kHeadSliceRows=8 LM head optimization), Q8_0 conv_proj, and SWA window-skip parity.
+    {
+        constexpr int kTargetLayers = 8, kEmbd = 256, kFf = 512, kVocab = 512;
+        constexpr int kHead = 4, kKv = 1, kHd = 128, kWin = 64, kBlock = 16;
+        constexpr int kConvG = 16, kRank = 256, kTopK = 16, kMaskTok = 511;
+
+        auto write_synth_dflash = [&](const fs::path& p, const std::string& arch_name, int embd_val) {
+            GgufBuilder g;
+            g.add_str("general.architecture", arch_name);
+            g.add_u32("dflash.block_count", 1u);
+            g.add_u32("dflash.embedding_length", (uint32_t) embd_val);
+            g.add_u32("dflash.feed_forward_length", kFf);
+            g.add_u32("dflash.attention.head_count", kHead);
+            g.add_u32("dflash.attention.head_count_kv", kKv);
+            g.add_u32("dflash.attention.key_length", kHd);
+            g.add_u32("dflash.attention.value_length", kHd);
+            g.add_u32("dflash.attention.sliding_window", kWin);
+            g.add_bool_arr("dflash.attention.sliding_window_pattern", {1u});
+            g.add_bool("dflash.attention.causal", false);
+            g.add_u32("dflash.block_size", kBlock);
+            g.add_u32("dflash.conv_kernel_size", 2u);
+            g.add_u32("dflash.conv_group_size", kConvG);
+            g.add_u32("dflash.selector_rank", kRank);
+            g.add_u32("dflash.selector_top_k", kTopK);
+            g.add_f32("dflash.attention.layer_norm_rms_epsilon", 1e-5f);
+            g.add_f32("dflash.rope.freq_base", 500000.0f);
+            g.add_u32_arr("dflash.target_layers", {1u, 5u});
+            std::vector<std::string> toks((size_t) kVocab);
+            for (int i = 0; i < kVocab; ++i) toks[(size_t) i] = "t" + std::to_string(i);
+            g.add_str_arr("tokenizer.ggml.tokens", toks);
+            g.add_u32("tokenizer.ggml.bos_token_id", 1u);
+            g.add_u32("tokenizer.ggml.eos_token_id", 2u);
+            g.add_u32("tokenizer.ggml.eot_token_id", 3u);
+            g.add_u32("tokenizer.ggml.mask_token_id", kMaskTok);
+
+            const auto bf16_seeded = [](size_t n, uint32_t seed) {
+                std::vector<float> v(n);
+                uint32_t s = seed;
+                for (size_t i = 0; i < n; ++i) {
+                    s = s * 1664525u + 1013904223u;
+                    v[i] = ((float) ((int) ((s >> 24) % 41u) - 20)) * 0.01f;
+                }
+                return v;
+            };
+            const uint64_t H = (uint64_t) embd_val;
+            const uint64_t P = (uint64_t) (4 * (embd_val / kConvG));
+            g.add_q8_0_tensor("fc.weight", {2u * H, H}, 0x101u);
+            g.add_f32_tensor("enc.output_norm.weight", {H}, 1.0f);
+            g.add_f32_tensor("output_norm.weight", {H}, 1.0f);
+            g.add_bf16_tensor_data("selector_hidden.weight", {H, kRank}, bf16_seeded((size_t) H * kRank, 0x201u));
+            g.add_bf16_tensor_data("selector_predecessor.weight", {kRank, kVocab}, bf16_seeded((size_t) kRank * kVocab, 0x202u));
+            g.add_bf16_tensor_data("selector_successor.weight", {kRank, kVocab}, bf16_seeded((size_t) kRank * kVocab, 0x203u));
+
+            g.add_f32_tensor("blk.0.attn_norm.weight", {H}, 1.0f);
+            g.add_f32_tensor("blk.0.ffn_norm.weight", {H}, 1.0f);
+            g.add_f32_tensor("blk.0.attn_q_norm.weight", {kHd}, 1.0f);
+            g.add_f32_tensor("blk.0.attn_k_norm.weight", {kHd}, 1.0f);
+            g.add_f32_tensor("blk.0.attn_conv_base", {H, 2u, 2u}, 0.5f);
+            g.add_f32_tensor("blk.0.ffn_conv_base", {H, 2u, 2u}, 0.5f);
+            g.add_bf16_tensor_data("blk.0.attn_conv_proj.weight", {H, P}, bf16_seeded((size_t) H * P, 0x301u));
+            g.add_bf16_tensor_data("blk.0.ffn_conv_proj.weight", {H, P}, bf16_seeded((size_t) H * P, 0x302u));
+            g.add_q8_0_tensor("blk.0.attn_q.weight", {H, (uint64_t) kHead * kHd}, 0x401u);
+            g.add_q8_0_tensor("blk.0.attn_k.weight", {H, (uint64_t) kKv * kHd}, 0x402u);
+            g.add_q8_0_tensor("blk.0.attn_v.weight", {H, (uint64_t) kKv * kHd}, 0x403u);
+            g.add_q8_0_tensor("blk.0.attn_output.weight", {(uint64_t) kHead * kHd, H}, 0x404u);
+            g.add_q8_0_tensor("blk.0.ffn_gate.weight", {H, kFf}, 0x405u);
+            g.add_q8_0_tensor("blk.0.ffn_up.weight", {H, kFf}, 0x406u);
+            g.add_q8_0_tensor("blk.0.ffn_down.weight", {kFf, H}, 0x407u);
+            g.write(p);
+        };
+
+        int cur_dev = 0;
+        cudaGetDevice(&cur_dev);
+        GlimmerDFlash2::TargetSpec spec;
+        spec.n_layer = kTargetLayers;
+        spec.n_embd = kEmbd;
+        spec.n_ff = kFf;
+        spec.n_vocab = kVocab;
+        spec.bos_id = 1;
+        spec.eos_id = 2;
+        spec.eot_id = 3;
+        spec.max_tap_rows = 128;
+        spec.device = cur_dev;
+        spec.reserve_vram_bytes = size_t(16) << 20;
+
+        const fs::path bad_arch = tmp.path / "df2_bad_arch.gguf";
+        const fs::path bad_dim = tmp.path / "df2_bad_dim.gguf";
+        const fs::path good_df2 = tmp.path / "df2_good.gguf";
+        write_synth_dflash(bad_arch, "muse-glimmer", kEmbd);
+        write_synth_dflash(bad_dim, "dflash", 128);
+        write_synth_dflash(good_df2, "dflash", kEmbd);
+
+        bool rej_arch = false;
+        try {
+            GlimmerDFlash2 d;
+            d.validate_and_open(bad_arch.string(), spec);
+        } catch (const std::exception& e) {
+            rej_arch = std::string(e.what()).find("general.architecture") != std::string::npos;
+        }
+        expect(rej_arch, "glimmer-dflash2: rejects wrong-architecture GGUF cleanly before GPU allocation");
+
+        bool rej_dim = false;
+        try {
+            GlimmerDFlash2 d;
+            d.validate_and_open(bad_dim.string(), spec);
+        } catch (const std::exception& e) {
+            rej_dim = std::string(e.what()).find("embedding_length mismatch") != std::string::npos;
+        }
+        expect(rej_dim, "glimmer-dflash2: rejects geometry-mismatched DFlash GGUF cleanly");
+
+        bool rej_vram = false;
+        {
+            ScopedEnv cap0("STRATA_POLY_GLIMMER_DF2_MAX_VRAM_MIB", "0");
+            ScopedEnv nostr("STRATA_POLY_GLIMMER_DF2_STREAM_LAYERS", "0");
+            try {
+                GlimmerDFlash2 d;
+                d.load(good_df2.string(), spec);
+            } catch (const std::exception& e) {
+                rej_vram = std::string(e.what()).find("insufficient VRAM") != std::string::npos;
+            }
+        }
+        expect(rej_vram, "glimmer-dflash2: rejects insufficient VRAM cleanly with itemized budget error");
+
+        // Resident vs 16 GiB streaming parity, Q8_0 conv_proj, n_emit=7 prefix parity, and SWA window-skip parity
+        bool parity_ok = false;
+        bool q8_and_emit_ok = false;
+        bool window_skip_ok = false;
+        try {
+            const size_t head_nblk = (size_t) kVocab * (kEmbd / 32);
+            std::vector<uint8_t> h_head(head_nblk * 34, 0);
+            uint32_t s = 0x5555u;
+            const uint16_t sc_f16 = 0x1c00u;
+            for (size_t b = 0; b < head_nblk; ++b) {
+                uint8_t* blk = h_head.data() + b * 34;
+                std::memcpy(blk, &sc_f16, 2);
+                for (int j = 0; j < 32; ++j) {
+                    s = s * 1664525u + 1013904223u;
+                    blk[2 + j] = (uint8_t) (int8_t) ((int) ((s >> 24) % 61u) - 30);
+                }
+            }
+            void* d_head = nullptr;
+            float* d_r = nullptr;
+            cudaStream_t st = nullptr;
+            cudaStreamCreate(&st);
+            cudaMalloc(&d_head, h_head.size());
+            cudaMemcpy(d_head, h_head.data(), h_head.size(), cudaMemcpyHostToDevice);
+            constexpr int kTotalPos = 96;   // > kWin (64) to exercise ring wrap & window skip
+            std::vector<float> h_r((size_t) kTotalPos * kEmbd);
+            for (size_t i = 0; i < h_r.size(); ++i) h_r[i] = std::sin((float) (i + 1) * 0.03f) * 0.2f;
+            cudaMalloc(&d_r, h_r.size() * sizeof(float));
+            cudaMemcpy(d_r, h_r.data(), h_r.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+            auto embed_fn = [&](int32_t tok, float* out) {
+                for (int c = 0; c < kEmbd; ++c) out[c] = std::cos((float) (tok * 13 + c) * 0.01f) * 0.25f;
+            };
+            auto run_one = [&](bool stream_mode, bool conv_q8, int n_want, int32_t* out_t, float* out_p) -> int {
+                ScopedEnv cap_none("STRATA_POLY_GLIMMER_DF2_MAX_VRAM_MIB", nullptr);
+                ScopedEnv sm("STRATA_POLY_GLIMMER_DF2_STREAM_LAYERS", stream_mode ? "1" : "0");
+                ScopedEnv cq("STRATA_POLY_GLIMMER_DF2_CONV_Q8", conv_q8 ? "1" : "0");
+                GlimmerDFlash2 d;
+                d.load(good_df2.string(), spec);
+                d.bind(embed_fn, d_head, 8u, 1.0f, st);
+                d.capture_tap(0, d_r, 4, st);
+                d.capture_tap(1, d_r, 4, st);
+                d.inject(4, 0, st);
+                int got = d.draft(7, 4, n_want, out_t, out_p, st);
+                d.reset();
+                return got;
+            };
+
+            int32_t t_res[15] = {}, t_str[15] = {};
+            float p_res[15] = {}, p_str[15] = {};
+            const int g_res = run_one(false, false, 15, t_res, p_res);
+            const int g_str = run_one(true, false, 15, t_str, p_str);
+            parity_ok = (g_res == 15 && g_str == 15);
+            for (int i = 0; i < 15 && parity_ok; ++i) {
+                parity_ok = parity_ok && (t_res[i] == t_str[i]) && (t_res[i] >= 0 && t_res[i] < kVocab) &&
+                            std::isfinite(p_res[i]) && p_res[i] > 0.f && p_res[i] <= 1.0001f;
+            }
+
+            // Resident Q8_0 conv_proj: verify n_want=7 matches prefix [0..6] of n_want=15 bit-for-bit
+            int32_t t_q8_15[15] = {}, t_q8_7[7] = {};
+            float p_q8_15[15] = {}, p_q8_7[7] = {};
+            const int g_q8_15 = run_one(false, true, 15, t_q8_15, p_q8_15);
+            const int g_q8_7 = run_one(false, true, 7, t_q8_7, p_q8_7);
+            q8_and_emit_ok = (g_q8_15 == 15 && g_q8_7 == 7);
+            for (int i = 0; i < 7 && q8_and_emit_ok; ++i) {
+                q8_and_emit_ok = q8_and_emit_ok && (t_q8_7[i] == t_q8_15[i]) &&
+                                 (std::fabs(p_q8_7[i] - p_q8_15[i]) < 1e-6f) &&
+                                 std::isfinite(p_q8_7[i]) && p_q8_7[i] > 0.f && p_q8_7[i] <= 1.0001f;
+            }
+
+            // SWA window-skip parity: injecting all 96 rows vs skipping first 32 and injecting [32..96)
+            // must produce bit-identical drafts at anchor_pos=96 (window=64 -> attends [33..96)).
+            {
+                ScopedEnv cap_none("STRATA_POLY_GLIMMER_DF2_MAX_VRAM_MIB", nullptr);
+                ScopedEnv sm("STRATA_POLY_GLIMMER_DF2_STREAM_LAYERS", "0");
+                ScopedEnv cq("STRATA_POLY_GLIMMER_DF2_CONV_Q8", "1");
+                GlimmerDFlash2 d;
+                d.load(good_df2.string(), spec);
+                d.bind(embed_fn, d_head, 8u, 1.0f, st);
+                // Full inject [0..96)
+                d.capture_tap(0, d_r, kTotalPos, st);
+                d.capture_tap(1, d_r, kTotalPos, st);
+                d.inject(kTotalPos, 0, st);
+                int32_t t_full[7] = {};
+                float p_full[7] = {};
+                const int g_full = d.draft(11, kTotalPos, 7, t_full, p_full, st);
+                d.reset();
+                // Skipped prefix: inject only [32..96)
+                const int skip = kTotalPos - kWin;
+                d.capture_tap(0, d_r + (size_t) skip * kEmbd, kWin, st);
+                d.capture_tap(1, d_r + (size_t) skip * kEmbd, kWin, st);
+                d.inject(kWin, skip, st);
+                int32_t t_skip[7] = {};
+                float p_skip[7] = {};
+                const int g_skip = d.draft(11, kTotalPos, 7, t_skip, p_skip, st);
+                window_skip_ok = (g_full == 7 && g_skip == 7);
+                for (int i = 0; i < 7 && window_skip_ok; ++i) {
+                    window_skip_ok = window_skip_ok && (t_full[i] == t_skip[i]) &&
+                                     (std::fabs(p_full[i] - p_skip[i]) < 1e-6f);
+                }
+            }
+
+            cudaFree(d_r);
+            cudaFree(d_head);
+            cudaStreamDestroy(st);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  glimmer-dflash2 parity test threw: %s\n", e.what());
+        }
+        expect(parity_ok && cudaGetLastError() == cudaSuccess,
+               "glimmer-dflash2: synthetic block-16 capture/inject/draft/reset matches bit-for-bit across resident and 16 GiB streaming modes");
+        expect(q8_and_emit_ok && cudaGetLastError() == cudaSuccess,
+               "glimmer-dflash2: resident Q8_0 conv_proj and n_want=7 LM head slice match n_want=15 prefix bit-for-bit");
+        expect(window_skip_ok && cudaGetLastError() == cudaSuccess,
+               "glimmer-dflash2: SWA window-skip inject produces bit-identical drafts to full-prefix inject");
+
+        // Direct bitwise parity check: wide_mmvq::run_exact (Q4_K, ncols=4..8) vs native_mmvq (ncols=1)
+        // plus wide_mmvq::run_fast (Q4_K, ncols=16) finite accuracy check.
+        {
+            constexpr int kIn = 512, kOut = 64, kCols = 16;
+            const int nblk = kIn / 256;
+            const size_t w_bytes = (size_t) kOut * (size_t) nblk * 144u;   // Q4_K block = 144 B
+            std::vector<uint8_t> h_w(w_bytes, 0);
+            uint32_t rng = 0x12345678u;
+            for (int r = 0; r < kOut; ++r) {
+                for (int b = 0; b < nblk; ++b) {
+                    uint8_t* blk = h_w.data() + ((size_t) r * nblk + b) * 144u;
+                    const uint16_t d = 0x2c00u, dmin = 0x2400u;   // small fp16 scales
+                    std::memcpy(blk, &d, 2);
+                    std::memcpy(blk + 2, &dmin, 2);
+                    for (int i = 4; i < 144; ++i) {
+                        rng = rng * 1664525u + 1013904223u;
+                        blk[i] = (uint8_t) (rng >> 24);
+                    }
+                }
+            }
+            std::vector<float> h_x((size_t) kCols * kIn);
+            for (size_t i = 0; i < h_x.size(); ++i) {
+                rng = rng * 1664525u + 1013904223u;
+                h_x[i] = ((float) ((int) (rng >> 24) - 128)) * 0.01f;
+            }
+            void *d_w = nullptr, *d_xq = nullptr;
+            float *d_x = nullptr, *d_y_ref = nullptr, *d_y_ex = nullptr, *d_y_fast = nullptr;
+            cudaStream_t st = nullptr;
+            cudaStreamCreate(&st);
+            cudaMalloc(&d_w, w_bytes);
+            cudaMalloc(&d_x, h_x.size() * sizeof(float));
+            cudaMalloc(&d_xq, (size_t) kCols * strata::kernels::native_q8_1_bytes(kIn));
+            cudaMalloc(&d_y_ref, (size_t) kCols * kOut * sizeof(float));
+            cudaMalloc(&d_y_ex, (size_t) 8 * kOut * sizeof(float));
+            cudaMalloc(&d_y_fast, (size_t) kCols * kOut * sizeof(float));
+            cudaMemcpy(d_w, h_w.data(), w_bytes, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice);
+            strata::kernels::native_quantize_q8_1(d_x, d_xq, kIn * kCols, 1, st);
+
+            const size_t xq_row = strata::kernels::native_q8_1_bytes(kIn);
+            for (int c = 0; c < kCols; ++c) {
+                strata::kernels::native_mmvq(12, d_w, (const uint8_t*) d_xq + (size_t) c * xq_row,
+                                             d_y_ref + (size_t) c * kOut, kIn, kOut, 1, st);
+            }
+            wide_mmvq::warm();
+            const bool ran_ex = wide_mmvq::run_exact(12, d_w, d_xq, d_y_ex, kIn, kOut, 8, st);
+            const bool ran_fast = wide_mmvq::run_fast(12, d_w, d_xq, d_y_fast, kIn, kOut, kCols, st);
+            cudaStreamSynchronize(st);
+
+            std::vector<float> y_ref((size_t) kCols * kOut), y_ex((size_t) 8 * kOut), y_fast((size_t) kCols * kOut);
+            cudaMemcpy(y_ref.data(), d_y_ref, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(y_ex.data(), d_y_ex, y_ex.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(y_fast.data(), d_y_fast, y_fast.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+            const bool exact_bitwise =
+                ran_ex && std::memcmp(y_ref.data(), y_ex.data(), (size_t) 8 * kOut * sizeof(float)) == 0;
+            float max_fast_err = 0.0f;
+            for (size_t i = 0; i < y_fast.size(); ++i) {
+                max_fast_err = std::max(max_fast_err, std::fabs(y_ref[i] - y_fast[i]));
+            }
+            expect(exact_bitwise && cudaGetLastError() == cudaSuccess,
+                   "wide_mmvq::run_exact Q4_K ncols=8 is bitwise identical to native_mmvq ncols=1");
+            expect(ran_fast && max_fast_err < 1e-3f && cudaGetLastError() == cudaSuccess,
+                   "wide_mmvq::run_fast Q4_K ncols=16 matches native_mmvq within 1e-3");
+
+            cudaFree(d_y_fast); cudaFree(d_y_ex); cudaFree(d_y_ref);
+            cudaFree(d_xq); cudaFree(d_x); cudaFree(d_w);
+            cudaStreamDestroy(st);
+        }
     }
 #endif
 

@@ -696,12 +696,13 @@ poly_q45k_mma_wide_kernel(const std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4KB
 #endif
 }
 
-// ---- 5. Fast unmasked m16n8k32 INT8 TC kernels for Q5_K / Q4_K / Q6_K at ncols = 3..8 ------------------------------
-// 128 threads (4 warps/CTA), 2 KiB static SMEM (zero Blackwell dynamic SMEM attrs, max occupancy), 4x fewer MMA ops
-// than lane-replaying masked wide kernels, exact int32 sub-block dot products.
+// ---- 5. Fast unmasked m16n8k32 INT8 TC kernels for Q5_K / Q4_K / Q6_K at ncols = 3..16 -----------------------------
+// 128 threads (4 warps/CTA), static double-buffered cp.async.ca SMEM (zero Blackwell dynamic SMEM attrs, high
+// occupancy), 4x fewer MMA ops than lane-replaying masked wide kernels, exact int32 sub-block dot products.
+// NTILES=1 handles ncols=3..8; NTILES=2 handles ncols=9..16 in a single weight pass (used by DFlash-2 B=16).
 
-template <bool IsQ5K>
-__global__ void __launch_bounds__(128, 4)
+template <bool IsQ5K, int NTILES = 1>
+__global__ void __launch_bounds__(128, NTILES == 1 ? 4 : 3)
 poly_q45k_mma_fast_kernel(const std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4KBlock>* __restrict__ w,
                           const WideQ81Block* __restrict__ x, float* __restrict__ y,
                           int n_in, int n_out, int ncols) {
@@ -712,7 +713,7 @@ poly_q45k_mma_fast_kernel(const std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4KB
     constexpr int kTotalChunks = 16 * kChunks;       // 176 or 144 16-byte chunks per K-block
     __shared__ alignas(16) uint8_t s_blk[2][16][kBlkBytes];
     __shared__ const uint8_t* s_row[16];
-    __shared__ float smem[4][16][8];
+    __shared__ float smem[4][16][8 * NTILES];
 
     pdl_trigger();
     pdl_wait();
@@ -753,12 +754,17 @@ poly_q45k_mma_fast_kernel(const std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4KB
         }
     };
 
-    const int c0_idx = min(2 * t, ncols - 1);
-    const int c1_idx = min(2 * t + 1, ncols - 1);
-
     if (nb > 0) stage_block(0, 0);
 
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc[NTILES][4];
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        acc[nt][0] = 0.0f;
+        acc[nt][1] = 0.0f;
+        acc[nt][2] = 0.0f;
+        acc[nt][3] = 0.0f;
+    }
+
     for (int kbx = 0; kbx < nb; ++kbx) {
         const int cur = kbx & 1;
         const int nxt = cur ^ 1;
@@ -813,42 +819,51 @@ poly_q45k_mma_fast_kernel(const std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4KB
         const float2 dmf_b = __half22float2(bb->dm);
 
         const int x_blk0 = kbx * 8 + bq8_offset;
-        const WideQ81Block* xg0 = g < ncols ? x + std::size_t(g) * x_stride + x_blk0 : nullptr;
-        const uint32_t b0_0 = xg0 ? uint32_t(reinterpret_cast<const int*>(xg0[0].qs)[t]) : 0u;
-        const uint32_t b1_0 = xg0 ? uint32_t(reinterpret_cast<const int*>(xg0[0].qs)[4 + t]) : 0u;
-        const uint32_t b0_1 = xg0 ? uint32_t(reinterpret_cast<const int*>(xg0[1].qs)[t]) : 0u;
-        const uint32_t b1_1 = xg0 ? uint32_t(reinterpret_cast<const int*>(xg0[1].qs)[4 + t]) : 0u;
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            const int cb = 8 * nt;
+            const int cg = cb + g;
+            const int c0_idx = min(cb + 2 * t, ncols - 1);
+            const int c1_idx = min(cb + 2 * t + 1, ncols - 1);
+            const WideQ81Block* xg0 = cg < ncols ? x + std::size_t(cg) * x_stride + x_blk0 : nullptr;
+            const uint32_t b0_0 = xg0 ? uint32_t(reinterpret_cast<const int*>(xg0[0].qs)[t]) : 0u;
+            const uint32_t b1_0 = xg0 ? uint32_t(reinterpret_cast<const int*>(xg0[0].qs)[4 + t]) : 0u;
+            const uint32_t b0_1 = xg0 ? uint32_t(reinterpret_cast<const int*>(xg0[1].qs)[t]) : 0u;
+            const uint32_t b1_1 = xg0 ? uint32_t(reinterpret_cast<const int*>(xg0[1].qs)[4 + t]) : 0u;
 
-        int d0[4], d1[4];
-        wide_mma_s8(d0, v00_a, v00_b, v10_a, v10_b, b0_0, b1_0);
-        wide_mma_s8(d1, v01_a, v01_b, v11_a, v11_b, b0_1, b1_1);
+            int d0[4], d1[4];
+            wide_mma_s8(d0, v00_a, v00_b, v10_a, v10_b, b0_0, b1_0);
+            wide_mma_s8(d1, v01_a, v01_b, v11_a, v11_b, b0_1, b1_1);
 
-        // Exact sum of quantized Q8_1 activations (matches native_mmvq's vec_dot_q4_K/q5_K_q8_1,
-        // avoiding the ~1e-2 ds.y vs d8*sum(qs) mismatch).
-        int d2_0_my = STRATA_DP4A(0x01010101, int(b0_0), STRATA_DP4A(0x01010101, int(b1_0), 0));
-        int d2_1_my = STRATA_DP4A(0x01010101, int(b0_1), STRATA_DP4A(0x01010101, int(b1_1), 0));
-        d2_0_my += __shfl_xor_sync(0xffffffffu, d2_0_my, 1);
-        d2_0_my += __shfl_xor_sync(0xffffffffu, d2_0_my, 2);
-        d2_1_my += __shfl_xor_sync(0xffffffffu, d2_1_my, 1);
-        d2_1_my += __shfl_xor_sync(0xffffffffu, d2_1_my, 2);
-        const int d2_0_c0 = __shfl_sync(0xffffffffu, d2_0_my, 4 * c0_idx);
-        const int d2_0_c1 = __shfl_sync(0xffffffffu, d2_0_my, 4 * c1_idx);
-        const int d2_1_c0 = __shfl_sync(0xffffffffu, d2_1_my, 4 * c0_idx);
-        const int d2_1_c1 = __shfl_sync(0xffffffffu, d2_1_my, 4 * c1_idx);
+            // Exact sum of quantized Q8_1 activations (matches native_mmvq's vec_dot_q4_K/q5_K_q8_1,
+            // avoiding the ~1e-2 ds.y vs d8*sum(qs) mismatch).
+            int d2_0_my = STRATA_DP4A(0x01010101, int(b0_0), STRATA_DP4A(0x01010101, int(b1_0), 0));
+            int d2_1_my = STRATA_DP4A(0x01010101, int(b0_1), STRATA_DP4A(0x01010101, int(b1_1), 0));
+            d2_0_my += __shfl_xor_sync(0xffffffffu, d2_0_my, 1);
+            d2_0_my += __shfl_xor_sync(0xffffffffu, d2_0_my, 2);
+            d2_1_my += __shfl_xor_sync(0xffffffffu, d2_1_my, 1);
+            d2_1_my += __shfl_xor_sync(0xffffffffu, d2_1_my, 2);
+            const int l0 = c0_idx - cb;
+            const int l1 = c1_idx - cb;
+            const int d2_0_c0 = __shfl_sync(0xffffffffu, d2_0_my, 4 * l0);
+            const int d2_0_c1 = __shfl_sync(0xffffffffu, d2_0_my, 4 * l1);
+            const int d2_1_c0 = __shfl_sync(0xffffffffu, d2_1_my, 4 * l0);
+            const int d2_1_c1 = __shfl_sync(0xffffffffu, d2_1_my, 4 * l1);
 
-        const WideQ81Block* xc0 = x + std::size_t(c0_idx) * x_stride + x_blk0;
-        const WideQ81Block* xc1 = x + std::size_t(c1_idx) * x_stride + x_blk0;
-        const float d8_0_c0 = __low2float(xc0[0].ds), d8_1_c0 = __low2float(xc0[1].ds);
-        const float d8_0_c1 = __low2float(xc1[0].ds), d8_1_c1 = __low2float(xc1[1].ds);
+            const WideQ81Block* xc0 = x + std::size_t(c0_idx) * x_stride + x_blk0;
+            const WideQ81Block* xc1 = x + std::size_t(c1_idx) * x_stride + x_blk0;
+            const float d8_0_c0 = __low2float(xc0[0].ds), d8_1_c0 = __low2float(xc0[1].ds);
+            const float d8_0_c1 = __low2float(xc1[0].ds), d8_1_c1 = __low2float(xc1[1].ds);
 
-        acc0 += dmf_a.x * (d8_0_c0 * float(d0[0] * sc0_a) + d8_1_c0 * float(d1[0] * sc1_a))
-              - dmf_a.y * (d8_0_c0 * float(d2_0_c0 * m0_a) + d8_1_c0 * float(d2_1_c0 * m1_a));
-        acc1 += dmf_a.x * (d8_0_c1 * float(d0[1] * sc0_a) + d8_1_c1 * float(d1[1] * sc1_a))
-              - dmf_a.y * (d8_0_c1 * float(d2_0_c1 * m0_a) + d8_1_c1 * float(d2_1_c1 * m1_a));
-        acc2 += dmf_b.x * (d8_0_c0 * float(d0[2] * sc0_b) + d8_1_c0 * float(d1[2] * sc1_b))
-              - dmf_b.y * (d8_0_c0 * float(d2_0_c0 * m0_b) + d8_1_c0 * float(d2_1_c0 * m1_b));
-        acc3 += dmf_b.x * (d8_0_c1 * float(d0[3] * sc0_b) + d8_1_c1 * float(d1[3] * sc1_b))
-              - dmf_b.y * (d8_0_c1 * float(d2_0_c1 * m0_b) + d8_1_c1 * float(d2_1_c1 * m1_b));
+            acc[nt][0] += dmf_a.x * (d8_0_c0 * float(d0[0] * sc0_a) + d8_1_c0 * float(d1[0] * sc1_a))
+                        - dmf_a.y * (d8_0_c0 * float(d2_0_c0 * m0_a) + d8_1_c0 * float(d2_1_c0 * m1_a));
+            acc[nt][1] += dmf_a.x * (d8_0_c1 * float(d0[1] * sc0_a) + d8_1_c1 * float(d1[1] * sc1_a))
+                        - dmf_a.y * (d8_0_c1 * float(d2_0_c1 * m0_a) + d8_1_c1 * float(d2_1_c1 * m1_a));
+            acc[nt][2] += dmf_b.x * (d8_0_c0 * float(d0[2] * sc0_b) + d8_1_c0 * float(d1[2] * sc1_b))
+                        - dmf_b.y * (d8_0_c0 * float(d2_0_c0 * m0_b) + d8_1_c0 * float(d2_1_c0 * m1_b));
+            acc[nt][3] += dmf_b.x * (d8_0_c1 * float(d0[3] * sc0_b) + d8_1_c1 * float(d1[3] * sc1_b))
+                        - dmf_b.y * (d8_0_c1 * float(d2_0_c1 * m0_b) + d8_1_c1 * float(d2_1_c1 * m1_b));
+        }
 
         if (kbx + 1 < nb) {
             __syncthreads();
@@ -856,15 +871,18 @@ poly_q45k_mma_fast_kernel(const std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4KB
         }
     }
 
-    smem[wp][g][2 * t] = acc0;
-    smem[wp][g][2 * t + 1] = acc1;
-    smem[wp][g + 8][2 * t] = acc2;
-    smem[wp][g + 8][2 * t + 1] = acc3;
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        smem[wp][g][8 * nt + 2 * t] = acc[nt][0];
+        smem[wp][g][8 * nt + 2 * t + 1] = acc[nt][1];
+        smem[wp][g + 8][8 * nt + 2 * t] = acc[nt][2];
+        smem[wp][g + 8][8 * nt + 2 * t + 1] = acc[nt][3];
+    }
     __syncthreads();
 
-    if (tid < 16 * ncols) {
-        const int row = tid & 15;
-        const int col = tid >> 4;
+    for (int i = tid; i < 16 * ncols; i += 128) {
+        const int row = i & 15;
+        const int col = i >> 4;
         if (row0 + row < n_out) {
             y[std::size_t(col) * n_out + row0 + row] =
                 (smem[0][row][col] + smem[1][row][col]) + (smem[2][row][col] + smem[3][row][col]);
@@ -1256,6 +1274,77 @@ bool run(int ggml_type, const void* weights, const void* x_q8_1, float* y,
     if (ggml_type == 13) return launch_q45k<true>(weights, x_q8_1, y, n_in, n_out, ncols, dc, s);
     if (ggml_type == 12) return launch_q45k<false>(weights, x_q8_1, y, n_in, n_out, ncols, dc, s);
     return false;
+#endif
+}
+
+bool run_exact(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+               int n_in, int n_out, int ncols, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+    (void) ggml_type; (void) weights; (void) x_q8_1; (void) y;
+    (void) n_in; (void) n_out; (void) ncols; (void) stream;
+    return false;
+#else
+    if (ncols < 4 || ncols > 8 || n_in <= 0 || n_out <= 0 || (n_in % kWideQK) != 0 ||
+        (ggml_type != 12 && ggml_type != 13) || !weights || !x_q8_1 || !y)
+        return false;
+    const DevCaps dc = query_caps();
+    if (dc.cap <= 0) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    const unsigned gx = unsigned((n_out + 15) / 16);
+    if (ggml_type == 13) {
+        launch_pdl(poly_q45k_mma_wide_kernel<true, 1>, dim3(gx, 1), dim3(256), wide_part_smem_bytes<1>(), s,
+                   static_cast<const WideQ5KBlock*>(weights), static_cast<const WideQ81Block*>(x_q8_1), y,
+                   n_in, n_out, ncols);
+        check_launch("q5k_exact<1>");
+        return true;
+    }
+    launch_pdl(poly_q45k_mma_wide_kernel<false, 1>, dim3(gx, 1), dim3(256), wide_part_smem_bytes<1>(), s,
+               static_cast<const WideQ4KBlock*>(weights), static_cast<const WideQ81Block*>(x_q8_1), y,
+               n_in, n_out, ncols);
+    check_launch("q4k_exact<1>");
+    return true;
+#endif
+}
+
+bool run_fast(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+              int n_in, int n_out, int ncols, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+    (void) ggml_type; (void) weights; (void) x_q8_1; (void) y;
+    (void) n_in; (void) n_out; (void) ncols; (void) stream;
+    return false;
+#else
+    if (n_out <= 0 || n_in <= 0 || ncols < 3 || ncols > 16 || !weights || !x_q8_1 || !y) return false;
+    if ((ggml_type != 12 && ggml_type != 13) || (n_in % kWideQK) != 0) return false;
+    const DevCaps dc = query_caps();
+    if (dc.cap <= 0) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    const unsigned gx = unsigned((n_out + 15) / 16);
+    if (ncols <= 8) {
+        if (ggml_type == 13) {
+            launch_pdl(poly_q45k_mma_fast_kernel<true, 1>, dim3(gx), dim3(128), 0, s,
+                       static_cast<const WideQ5KBlock*>(weights), static_cast<const WideQ81Block*>(x_q8_1), y,
+                       n_in, n_out, ncols);
+            check_launch("q5k_fast1");
+            return true;
+        }
+        launch_pdl(poly_q45k_mma_fast_kernel<false, 1>, dim3(gx), dim3(128), 0, s,
+                   static_cast<const WideQ4KBlock*>(weights), static_cast<const WideQ81Block*>(x_q8_1), y,
+                   n_in, n_out, ncols);
+        check_launch("q4k_fast1");
+        return true;
+    }
+    if (ggml_type == 13) {
+        launch_pdl(poly_q45k_mma_fast_kernel<true, 2>, dim3(gx), dim3(128), 0, s,
+                   static_cast<const WideQ5KBlock*>(weights), static_cast<const WideQ81Block*>(x_q8_1), y,
+                   n_in, n_out, ncols);
+        check_launch("q5k_fast2");
+        return true;
+    }
+    launch_pdl(poly_q45k_mma_fast_kernel<false, 2>, dim3(gx), dim3(128), 0, s,
+               static_cast<const WideQ4KBlock*>(weights), static_cast<const WideQ81Block*>(x_q8_1), y,
+               n_in, n_out, ncols);
+    check_launch("q4k_fast2");
+    return true;
 #endif
 }
 

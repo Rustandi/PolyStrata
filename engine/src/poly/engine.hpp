@@ -666,7 +666,9 @@ public:
 #endif
     /// Optional hint from caller before a multi-chunk prompt read loop giving the total target prompt length,
     /// allowing sliding-window drafters (DFlash2/DMTP) to skip D2H/context work for tokens outside the final window.
-    virtual void set_prompt_end_hint(int64_t end_pos) { (void) end_pos; }
+    virtual void set_prompt_end_hint(int64_t end_pos) {
+        if (next_) next_->set_prompt_end_hint(end_pos);
+    }
 
     /// Whether the architecture reads pictures.
     virtual bool sees() const { return false; }
@@ -782,11 +784,11 @@ public:
     /// Commit `kept[i] in [0..row_counts[i]]` tokens per sequence from the pending step_batch() call.
     void keep_step_batch(const int* kept);
     /// True when the bound sequence's external block drafter needs a 1-token eval() seed before block drafting.
-    virtual bool df2_needs_seed() const { return false; }
+    virtual bool df2_needs_seed() const { return next_ ? next_->df2_needs_seed() : false; }
     /// Ask the next greedy window() (with eval_picks()) to fuse GPU accept + draft block before its single sync.
     void fuse_draft_next() { fuse_draft_ = true; }
     virtual bool can_fuse_draft() const { return false; }
-    virtual int draft_block_cap() const { return opt_.window; }
+    virtual int draft_block_cap() const { return next_ ? next_->draft_block_cap() : opt_.window; }
     /// True when the active block drafter supports self-speculative 2nd-block extension (Wave 2A: B=8 -> B=15).
     virtual bool can_draft_extend() const { return false; }
     /// Extend the last Block 1 draft from `anchor2` at position `pos() + offset` into `toks`/`probs`.
@@ -801,10 +803,10 @@ public:
     virtual bool tree_verify_supported() const { return false; }
     bool can_tree_verify(int t) const { return tree_verify_active(t); }
     /// Non-null when the last guess_block() produced a B<=8 tree topology eligible for tree verify.
-    virtual const PolyTreeSpec* block_tree() const { return nullptr; }
-    int block_drafts() const { return block_n_; }
-    int32_t block_token(int i) const { return h_block_[i].token; }
-    float block_prob(int i) const { return h_block_[i].prob; }
+    virtual const PolyTreeSpec* block_tree() const { return next_ ? next_->block_tree() : nullptr; }
+    int block_drafts() const { return next_ ? next_->block_drafts() : block_n_; }
+    int32_t block_token(int i) const { return next_ ? next_->block_token(i) : h_block_[i].token; }
+    float block_prob(int i) const { return next_ ? next_->block_prob(i) : h_block_[i].prob; }
     /// Test only: the calls read()'s layer-major path gave the draft block's rows (draft_rows()) on the card that has
     /// the block, since load.  Two or more in one read are back-to-back refills of its pinned input rows.
     int64_t read_draft_calls_for_test() const { return next_ ? next_->read_draft_calls_for_test() : read_draft_calls_; }

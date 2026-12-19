@@ -37,11 +37,28 @@ public:
         put_str(b, v);
         kv_.push_back({k, 8u, std::move(b)});
     }
+    void add_bool(const std::string& k, bool v) {
+        kv_.push_back({k, 7u, {uint8_t(v ? 1u : 0u)}});
+    }
     void add_u32_arr(const std::string& k, const std::vector<uint32_t>& v) {
         std::vector<uint8_t> b;
         put_u32(b, 4u);
         put_u64(b, (uint64_t) v.size());
         for (uint32_t x : v) put_u32(b, x);
+        kv_.push_back({k, 9u, std::move(b)});
+    }
+    void add_bool_arr(const std::string& k, const std::vector<uint8_t>& v) {
+        std::vector<uint8_t> b;
+        put_u32(b, 7u);
+        put_u64(b, (uint64_t) v.size());
+        for (uint8_t x : v) b.push_back(x ? 1u : 0u);
+        kv_.push_back({k, 9u, std::move(b)});
+    }
+    void add_str_arr(const std::string& k, const std::vector<std::string>& v) {
+        std::vector<uint8_t> b;
+        put_u32(b, 8u);
+        put_u64(b, (uint64_t) v.size());
+        for (const std::string& s : v) put_str(b, s);
         kv_.push_back({k, 9u, std::move(b)});
     }
 

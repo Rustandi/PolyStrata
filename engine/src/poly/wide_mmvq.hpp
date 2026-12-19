@@ -36,4 +36,13 @@ bool run_q80_8blk(const void* weights, const void* x_q8_1, float* y,
 bool run(int ggml_type, const void* weights, const void* x_q8_1, float* y,
          int n_in, int n_out, int ncols, void* stream, bool allow_narrow_q80 = true);
 
+/// Exact masked-MMA Q4_K/Q5_K kernel (replaying native_mmvq's warp_sum XOR butterfly bit-for-bit) for `4 <= ncols <= 8`.
+bool run_exact(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+               int n_in, int n_out, int ncols, void* stream);
+
+/// Fast unmasked double-buffered cp.async.ca Q4_K/Q5_K MMA for `3 <= ncols <= 16` (1-pass over weights for B<=16).
+/// Intended for speculative drafters (e.g. DFlash-2) where target verification guarantees lossless greedy parity.
+bool run_fast(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+              int n_in, int n_out, int ncols, void* stream);
+
 }  // namespace strata::poly::wide_mmvq

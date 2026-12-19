@@ -5588,10 +5588,11 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     const bool qwen4 = name == "qwen4exp";
     if (name == "muse-glimmer") {
 #if defined(STRATA_POLY_MUSE_GLIMMER)
-        if (o.batch > 0 || !o.draft_model.empty() || !o.dmtp_dir.empty())
-            throw std::runtime_error("Muse Glimmer supports one sequence and no draft model");
-        // The ordinary lookup window (up to eight rows) runs without a draft model.
-        o.draft = false;
+        if (o.batch > 0 || !o.dmtp_dir.empty())
+            throw std::runtime_error("Muse Glimmer supports one sequence and no DMTP drafter");
+        // Without --draft-model, the ordinary lookup window (up to eight rows) runs without a drafter.
+        // With --draft-model, opt-in native DFlash-2 activates in MuseGlimmer::load_block_drafter().
+        if (o.draft_model.empty()) o.draft = false;
         o.gpu_experts = false;
         o.ram_experts_mib = -1;
 #else
@@ -5828,6 +5829,8 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         starts = layer_starts(o.layer_split, file, (int) blocks->u - (nextn ? (int) nextn->u : 0), cards, keep_lo,
                               keep_hi, loop_runs, &swap);
         ck(cudaSetDevice(was), "cudaSetDevice");
+        if (name == "muse-glimmer" && !o.draft_model.empty() && starts.size() > 2)
+            throw std::runtime_error("Muse Glimmer DFlash-2 supports 1 or 2 GPUs");
     }
     if (starts.empty()) {
         std::unique_ptr<Engine> engine = make();
@@ -5862,7 +5865,7 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         if (!last) {
             if (o.draft && (o.cold_lut || o.cold_q2_lut)) e->cold_lut_split_draft_ = o.draft_model;
             so.draft = false;
-            if (!inkling) so.draft_model.clear();
+            if (!inkling && name != "muse-glimmer") so.draft_model.clear();
         }
         if (first) {
             so.window = first->opt_.window;   // every card's windows are the first one's
@@ -10242,7 +10245,10 @@ void Engine::load(const Options& o) {
         std::fprintf(stderr, "strata-poly: STRATA_POLY_STREAM_STAGE: %s\n",
                      stream_stage_ ? "streaming CPU stores for expert staging" : "unsupported CPU build; stock copies");
     gg_ = std::make_unique<Shards>(opt_.model, opt_.shards, !opt_.ple_gguf.empty());
-    if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1 && !is_external_draft(opt_.draft_model))
+    const MetaValue* top_arch = gg_->get("general.architecture");
+    const bool is_glimmer_arch = top_arch && top_arch->s == "muse-glimmer";
+    if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1 && !is_glimmer_arch &&
+        !is_external_draft(opt_.draft_model))
         dg_ = std::make_unique<Shards>(opt_.draft_model);
 #if defined(STRATA_GPU_METAL)
     if (opt_.kv_format == KvFmt::kAuto) {
@@ -13405,8 +13411,14 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     // window() clears windowed_ before projecting into wlogits_. keep() can replay rows while win_ is set.
     const bool exact = exact_window_mmvq_ && (windowed_ || y == wlogits_ || win_ > 0);
-    if (!exact && wide_mmvq::enabled() && wide_mmvq::run((int) w.type, w.p, xq, y, w.n_in, w.n_out, n, st_))
-        return;
+    if (wide_mmvq::enabled()) {
+        if (!exact && wide_mmvq::run((int) w.type, w.p, xq, y, w.n_in, w.n_out, n, st_)) return;
+        static const bool exact_wide = [] {
+            const char* v = std::getenv("STRATA_POLY_EXACT_WIDE_MMA");
+            return !(v != nullptr && v[0] == '0');
+        }();
+        if (exact && exact_wide && wide_mmvq::run_exact((int) w.type, w.p, xq, y, w.n_in, w.n_out, n, st_)) return;
+    }
 #endif
     // a launch takes up to 8 tokens (16 where Apple10's 16-row kernels take the matrix), and each comes out as it
     // would alone

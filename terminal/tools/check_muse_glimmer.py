@@ -63,7 +63,7 @@ MAX_NEW = 384
 
 
 def generate(exe, model, requests, *, mode="normal", dense_min=None, max_context=4096, prompt_batch=128, kv=None,
-             kv_whole=False, layer_split=None):
+             kv_whole=False, layer_split=None, draft_model=None):
     env = os.environ.copy()
     if mode != "normal":
         for name in ("STRATA_SPEC_FIXED", "STRATA_SPEC_FIXED_TABLE", "STRATA_POLY_TRACE_LOOKUP"):
@@ -79,6 +79,7 @@ def generate(exe, model, requests, *, mode="normal", dense_min=None, max_context
         [exe, "--model", model, "--serve", "--max-context", str(max_context), "--prompt-batch", str(prompt_batch),
          *(["--kv", kv] if kv else []), *(["--kv-whole"] if kv_whole else []),
          *(["--layer-split", layer_split] if layer_split else []),
+         *(["--draft-model", draft_model] if draft_model and mode != "serial" else []),
          *(["--window", "1"] if mode == "serial" else [])],
         input=commands + "QUIT\n", stdout=subprocess.PIPE, stderr=subprocess.PIPE if mode != "normal" else None,
         text=True, env=env, timeout=max(600, sum(len(ids) for ids, _ in requests) / 20),
@@ -190,6 +191,7 @@ def main():
     parser.add_argument("--kv", choices=["q8_0"], help="quantize both key and value caches")
     parser.add_argument("--kv-whole", action="store_true", help="allocate the entire KV cache at load time")
     parser.add_argument("--layer-split", help="split layers across visible CUDA GPUs (e.g. auto or 23)")
+    parser.add_argument("--draft-model", help="optional Muse Glimmer DFlash-2 companion GGUF")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--prompt", help="ask a single question instead of running the checks")
     mode.add_argument("--prompt-file", type=Path, help="read a UTF-8 prompt from a file")
@@ -204,7 +206,7 @@ def main():
     if args.prompt_file is not None:
         args.prompt = args.prompt_file.read_text(encoding="utf-8-sig")
     run = partial(generate, args.exe, args.model, max_context=args.max_context, prompt_batch=args.prompt_batch,
-                  kv=args.kv, kv_whole=args.kv_whole, layer_split=args.layer_split)
+                  kv=args.kv, kv_whole=args.kv_whole, layer_split=args.layer_split, draft_model=args.draft_model)
     tok = Tokenizer.from_gguf(args.model)
     bos = tok.decode([meta["tokenizer.ggml.bos_token_id"]])
     with tempfile.TemporaryDirectory() as directory:
