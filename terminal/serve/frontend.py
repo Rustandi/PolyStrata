@@ -16,6 +16,8 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 from __future__ import annotations
 
 import ast
+import datetime
+import html
 import json
 import math
 import logging
@@ -87,18 +89,27 @@ def _split_inline_think(messages: list[dict]) -> list[dict]:
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path | None = None, *, source: str | None = None):
         def raise_exception(message):
             raise TemplateRequestError(message)
 
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
+        def strftime_now(fmt: str) -> str:
+            return datetime.datetime.now().strftime(fmt)
+
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
         env.filters["tojson"] = tojson
         env.filters["from_json"] = json.loads           # DeepSeek V4's template reads a call's arguments with it
         env.globals["raise_exception"] = raise_exception
-        self.source = Path(path).read_text(encoding="utf-8")
+        env.globals["strftime_now"] = strftime_now
+        if source is not None:
+            self.source = source
+        elif path is not None:
+            self.source = Path(path).read_text(encoding="utf-8")
+        else:
+            raise ValueError("ChatTemplate requires either path or source")
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._has_last_query = "last_query_index" in self.source
         self._has_emit_effort = "emit_thinking_effort" in self.source
@@ -211,6 +222,25 @@ class ChatTemplate:
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": hy4_calls(2),
                     "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
+        if "<atem:function_calls>" in self.source and "<atem:invoke" in self.source:
+            def atem_calls(count):
+                calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}}
+                         for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "",
+                                   "tool_calls": [{"id": f"call_{i}", "function": call} for i, call in enumerate(calls)]}]
+                messages += [{"role": "tool", "name": f"strata_caps_call_{i}", "tool_call_id": f"call_{i}",
+                              "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
+                prompt = render(messages, tools)
+                return all(f'<atem:invoke name="strata_caps_call_{i}">' in prompt
+                           and f'<atem:parameter name="arg">strata_caps_arg_{i}</atem:parameter>' in prompt
+                           and f"strata_caps_result_{i}" in prompt for i in range(count))
+            return {"supports_tools": all(s in tool_prompt for s in
+                                          ("strata_caps_call_0", "strata_caps_description", "<atem:function_calls>")),
+                    "supports_tool_calls": atem_calls(1),
+                    "supports_system_role": "strata_caps_system" in render(
+                        [{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": atem_calls(2),
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
         return {"supports_tools": all(s in tool_prompt for s in
                                       ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<function=")),
                 "supports_tool_calls": calls_supported(1),
@@ -252,13 +282,16 @@ _EFFORT_QWEN4 = {"none": None, "off": None, "minimal": None, "disabled": None, "
 _EFFORT_INKLING = {"none": None, "off": None, "disabled": None, "false": None,
                    "minimal": "minimal", "low": "low", "medium": 0.4, "high": "high",
                    "xhigh": "xhigh", "max": "max", "maximum": "max"}
+_EFFORT_GLIMMER = {"none": None, "off": None, "disabled": None, "false": None,
+                   "minimal": "low", "low": "low", "medium": "medium", "high": "high",
+                   "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 _FAMILY: str | None = None
 
 
 def use_family(family: str | None) -> None:
     """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): the Qwen table,
-    Qwen4's (off/low/high/xhigh), Hy4-Flash's (its template knows no_think, high and max: serve/hy4_dialect.py), or
-    Inkling 2's (minimal, low, medium, high, xhigh, max, or 0..0.99)."""
+    Qwen4's (off/low/high/xhigh), Hy4-Flash's (its template knows no_think, high and max: serve/hy4_dialect.py),
+    Muse Glimmer's (low/medium/high/xhigh), or Inkling 2's (minimal, low, medium, high, xhigh, max, or 0..0.99)."""
     global _FAMILY
     _FAMILY = family
     EFFORT.clear()
@@ -268,6 +301,9 @@ def use_family(family: str | None) -> None:
         return
     if family == "inkling":
         EFFORT.update(_EFFORT_INKLING)
+        return
+    if family == "glimmer":
+        EFFORT.update(_EFFORT_GLIMMER)
         return
     if family == "qwen4":
         EFFORT.update(_EFFORT_QWEN4)
@@ -4341,10 +4377,216 @@ class Hy4OutputParser(OutputParser):
         return out + super().finish(reason)
 
 
+GLIMMER_START = "<|start|>"
+GLIMMER_MSG = "<|message|>"
+GLIMMER_EOM = "<|eom|>"
+GLIMMER_EOT = "<|eot|>"
+GLIMMER_EOS = "<|eos|>"
+GLIMMER_TEXT_OPEN = " to=user<|message|>"
+GLIMMER_HEADER_MAX = 256
+_GLIMMER_TO_RE = re.compile(r"\bto=([^\s<>]+)")
+_ATEM_INVOKE_RE = re.compile(
+    r'<atem:invoke\s+name="([^"]+)">(.*?)(?:</atem:invoke>|(?=<atem:invoke\b)|</atem:function_calls>|$)',
+    re.S,
+)
+_ATEM_PARAM_RE = re.compile(r'<atem:parameter\s+name="([^"]+)">(.*?)</atem:parameter>', re.S)
+
+
+def glimmer_forced_call(force: str | None) -> str | None:
+    """forced_call()'s opening of a call, in Muse Glimmer's ATEM recipient-channel spelling."""
+    if not force:
+        return None
+    name = force.partition(FUNC_START)[2].partition(">")[0].strip()
+    if not name:
+        return None
+    esc_name = html.escape(name, quote=True)
+    return (f" to={name}{GLIMMER_MSG}<atem:function_calls>\n"
+            f'<atem:invoke name="{esc_name}">\n')
+
+
+class MuseGlimmerOutputParser(OutputParser):
+    """Incremental parser for Meta Muse Glimmer 1.5 recipient-channel replies:
+
+        <|start|>assistant to=self<|message|>...<|eom|>
+        <|start|>assistant to=commentary<|message|>...<|eom|>
+        <|start|>assistant to=TOOL<|message|><atem:function_calls>
+        <atem:invoke name="TOOL">
+        <atem:parameter name="k">v</atem:parameter>
+        </atem:invoke>
+        </atem:function_calls><|eom|>
+        <|start|>assistant to=user<|message|>...<|eot|>
+
+    Prompt generation ends on `<|start|>assistant`, so the first message begins directly in `header` mode
+    (or `content` mode when `opened=True` after appending ` to=user<|message|>` to suppress thinking)."""
+
+    STATES = {"between": "content", "header": "header", "reasoning": "reasoning", "content": "text", "call": "call"}
+    _BLOCK_ENDS = (GLIMMER_EOM, GLIMMER_EOT, GLIMMER_EOS, GLIMMER_START)
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 call_format: str = "atem", opened: bool = False, compact_think: bool = False,
+                 plain_content: bool = False):
+        super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=False,
+                         declared_only=declared_only, deferred=deferred, call_format="function", opened=False,
+                         plain_content=plain_content)
+        self.gbuf = ""
+        self.mode = "content" if opened else "header"
+        self.recipient = "user" if opened else ""
+
+    @property
+    def state(self) -> str:
+        mode = getattr(self, "mode", None)
+        return self.STATES[mode] if mode is not None else self._state
+
+    @state.setter
+    def state(self, value: str):
+        self._state = value
+
+    @property
+    def clean(self) -> bool:
+        return not self.gbuf
+
+    def feed(self, delta: str) -> list[Event]:
+        if self.plain_content and self.mode == "content":
+            if self.gbuf:
+                delta, self.gbuf = self.gbuf + delta, ""
+            return [Event("content", delta)] if delta else []
+        if not self.gbuf and delta and self.mode in ("reasoning", "content") and "<" not in delta:
+            return [Event(self.mode, delta)]
+        self.gbuf += delta
+        return self._read(False)
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        return self._read(True)
+
+    def _emit_atem(self, body: str) -> list[Event]:
+        out: list[Event] = []
+        matches = list(_ATEM_INVOKE_RE.finditer(body))
+        if not matches:
+            return [Event("content", body)] if body.strip() else []
+        for m in matches:
+            raw_name = html.unescape(m.group(1)).strip()
+            name = self.aliases.get(raw_name, raw_name)
+            if not name or not self._callable(name):
+                out.append(Event("content", m.group(0)))
+                continue
+            schema = self.schemas.get(name) or {}
+            props = (schema.get("parameters") or {}).get("properties") or {}
+            args: dict = {}
+            for pm in _ATEM_PARAM_RE.finditer(m.group(2)):
+                pname = html.unescape(pm.group(1)).strip()
+                pval_raw = pm.group(2)
+                val = coerce_value(pval_raw, declared_type(props.get(pname)))
+                if val is not _SKIP:
+                    args[pname] = val
+            call = ToolCall(name, args)
+            if self.stream_tools:
+                out.append(Event("tool_start", call=call))
+                out.append(Event("tool_args", json.dumps(args, ensure_ascii=False), call=call))
+            out.append(Event("tool_call", call=call))
+        return out
+
+    def _read(self, final: bool) -> list[Event]:
+        out: list[Event] = []
+        while True:
+            s = self.gbuf
+            if self.mode == "between":
+                if s.startswith(GLIMMER_EOM):
+                    self.gbuf = s[len(GLIMMER_EOM):]
+                    continue
+                if s.startswith(GLIMMER_EOT):
+                    self.gbuf = s[len(GLIMMER_EOT):]
+                    continue
+                if s.startswith(GLIMMER_EOS):
+                    self.gbuf = s[len(GLIMMER_EOS):]
+                    continue
+                if s.startswith(GLIMMER_START):
+                    self.gbuf, self.mode, self.recipient = s[len(GLIMMER_START):], "header", ""
+                    continue
+                stripped = s.lstrip()
+                if stripped.startswith(GLIMMER_START):
+                    self.gbuf, self.mode, self.recipient = stripped[len(GLIMMER_START):], "header", ""
+                    continue
+                if stripped.startswith("to=") or stripped.startswith("assistant to="):
+                    self.gbuf, self.mode, self.recipient = stripped, "header", ""
+                    continue
+                at = min((i for i in (s.find(t) for t in self._BLOCK_ENDS) if i >= 0), default=-1)
+                text = s if at < 0 else s[:at]
+                hold = 0 if final or at >= 0 else _held_tail(text, self._BLOCK_ENDS)
+                text = text[:len(text) - hold]
+                if text.strip():
+                    out.append(Event("content", text))
+                self.gbuf = s[len(text):]
+                if at < 0:
+                    if final:
+                        self.gbuf = ""
+                    return out
+                continue
+
+            if self.mode == "header":
+                if s.startswith(GLIMMER_START):
+                    self.gbuf = s[len(GLIMMER_START):]
+                    continue
+                at = s.find(GLIMMER_MSG)
+                if at < 0:
+                    if final or len(s) > GLIMMER_HEADER_MAX or "\n\n" in s:
+                        self.mode, self.recipient = "content", "user"
+                        continue
+                    return out
+                hdr = s[:at].strip()
+                self.gbuf = s[at + len(GLIMMER_MSG):]
+                m = _GLIMMER_TO_RE.search(hdr)
+                rec = m.group(1) if m else "user"
+                self.recipient = rec
+                if rec == "self":
+                    self.mode = "reasoning"
+                elif rec in ("user", "commentary"):
+                    self.mode = "content"
+                else:
+                    self.mode = "call"
+                continue
+
+            if self.plain_content and self.mode == "content":
+                if s:
+                    out.append(Event("content", s))
+                    self.gbuf = ""
+                return out
+
+            ends = [(i, len(t) if t != GLIMMER_START else 0)
+                    for t in self._BLOCK_ENDS for i in (s.find(t),) if i >= 0]
+            end = min(ends) if ends else None
+
+            if self.mode == "call":
+                if end is None and not final:
+                    return out
+                body = s if end is None else s[:end[0]]
+                out += self._emit_atem(body)
+                self.gbuf = "" if end is None else s[end[0] + end[1]:]
+                self.mode = "between"
+                if end is None:
+                    return out
+                continue
+
+            text = s if end is None else s[:end[0]]
+            hold = 0 if final or end is not None else _held_tail(text, self._BLOCK_ENDS)
+            text = text[:len(text) - hold]
+            if text:
+                out.append(Event(self.mode, text))
+            if end is None:
+                self.gbuf = "" if final else s[len(text):]
+                return out
+            self.gbuf = s[end[0] + end[1]:]
+            self.mode = "between"
+
+
 def parser_for_template(source: str | None):
     """The OutputParser class for a chat template's text, by the tool-call form the template documents (serve/toolformat.py):
-    the JSON form gets JsonOutputParser; the XML form every PolyStrata model ships with, templates without tools, and forms nothing
+    the JSON form gets JsonOutputParser; the ATEM form gets MuseGlimmerOutputParser; the XML form every PolyStrata model ships with, templates without tools, and forms nothing
     here reads keep OutputParser (the same class as before this existed)."""
     from serve import toolformat
     kind = toolformat.tool_format(source or "")
-    return Hy4OutputParser if kind == "hy4" else JsonOutputParser if kind == "json" else OutputParser
+    if kind == "hy4":
+        return Hy4OutputParser
+    if kind == "atem":
+        return MuseGlimmerOutputParser
+    return JsonOutputParser if kind == "json" else OutputParser

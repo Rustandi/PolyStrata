@@ -349,6 +349,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
 from serve.frontend import (CALL_END, CALL_START, DSML, FUNC_END, FUNC_START, GEMMA_CALL, IMAGE_PARTS, LFM2_CALL, TEXT_PARTS, THINK_END,  # noqa: E402
                             ChatTemplate, Event, OutputParser,
                             InklingOutputParser, INK_END, INK_MSG, INK_TEXT_OPEN, inkling_forced_call,
+                            MuseGlimmerOutputParser, GLIMMER_EOM, GLIMMER_START, GLIMMER_TEXT_OPEN, glimmer_forced_call,
                             parser_for_template, anthropic_cache_breakpoints, anthropic_to_messages, anthropic_tools, _filter_empty_turns, _text_of,
                             forced_call, gemma_model_turn, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals)
@@ -705,7 +706,8 @@ QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep
 TURN_OPENERS = {"function": ("<|im_start|>",), "gemma": ("<|turn>",),
                 "glm": ("<|system|>", "<|developer|>", "<|user|>", "<|assistant|>", "<|observation|>"),
                 "dsml": ("<｜User｜>", "<｜Assistant｜>"), "lfm2": ("<|im_start|>",),
-                "inkling": ("<|message_system|>", "<|message_user|>", "<|message_tool|>", "<|message_model|>")}
+                "inkling": ("<|message_system|>", "<|message_user|>", "<|message_tool|>", "<|message_model|>"),
+                "atem": ("<|start|>",)}
 # A model whose turns are not its call format's: Laguna writes GLM's calls, and of its turn tags only <assistant> is
 # one token (<system>, <user> and <tool_response> are text)
 TURN_OPENERS_OF_PRE = {"laguna": ("<assistant>",)}
@@ -936,6 +938,22 @@ def inkling_template_kwargs(kwargs: dict, default=0.4) -> dict:
         level = effort
     else:
         level = default
+    rest = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
+    return {**rest, "reasoning_effort": level}
+
+
+def glimmer_template_kwargs(kwargs: dict) -> dict:
+    """Muse Glimmer's template requires reasoning_effort in {'low', 'medium', 'high', 'xhigh'}."""
+    effort = kwargs.get("reasoning_effort")
+    off = kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none", "disabled", "false")
+    if off:
+        level = "low"
+    elif effort is None or effort == "":
+        level = "high"
+    else:
+        key = str(effort).strip().lower()
+        level = {"minimal": "low", "low": "low", "medium": "medium", "high": "high",
+                 "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}.get(key, "high")
     rest = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
     return {**rest, "reasoning_effort": level}
 
@@ -6785,6 +6803,8 @@ def effective_effort_position(cfg: dict) -> str:
         if pos not in ("start", "end"):
             raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
         return pos
+    if cfg.get("arch") == "muse-glimmer":
+        return "start"
     if cfg.get("arch") == "qwen4exp" or effective_shared_prefix_mib(cfg) > 0 or _has_conversation_cache(cfg):
         return "end"
     return "start"
@@ -8188,7 +8208,10 @@ class Service:
         pre = getattr(tokenizer, "pre", "")
         self.compact_think = bool(getattr(self.template, "compact_think", False))
         self.qwen4 = (pre == "qwen4") or bool(getattr(self.template, "_is_qwen4", False))
-        self.call_format = "glm" if pre in ("glm4", "glm5", "flint", "laguna") else "gemma" if pre == "gemma4" else \
+        from serve import toolformat as _toolformat
+        tpl_fmt = _toolformat.tool_format(getattr(self.template, "source", None) or "")
+        self.call_format = "atem" if tpl_fmt == "atem" else \
+            "glm" if pre in ("glm4", "glm5", "flint", "laguna") else "gemma" if pre == "gemma4" else \
             "dsml" if pre in ("joyai-llm", "deepseek-v3") else "lfm2" if pre == "lfm2" else \
             "inkling" if pre == "inkling2" else "function"
         self.text_open_ids = []
@@ -8196,7 +8219,18 @@ class Service:
             self.parser_cls = InklingOutputParser
             self.text_open_ids = tokenizer.encode(INK_TEXT_OPEN, parse_special=True)
             self._force_text = inkling_forced_call
-        self.set_family("hy4" if self.hy4 else "inkling" if self.call_format == "inkling"
+        elif self.call_format == "atem":
+            self.parser_cls = MuseGlimmerOutputParser
+            self.text_open_ids = tokenizer.encode(GLIMMER_TEXT_OPEN, parse_special=True)
+            self._force_text = glimmer_forced_call
+            # Never stop generation on <|eom|> (channel separator between to=self / to=tool / to=user).
+            eom_ids = tokenizer.encode(GLIMMER_EOM, parse_special=True)
+            if len(eom_ids) == 1:
+                self.stop_ids.discard(eom_ids[0])
+                if self.stop_ids:
+                    self.engine.eos_ids = frozenset(self.stop_ids)
+        self.set_family("hy4" if self.hy4 else "glimmer" if self.call_format == "atem"
+                        else "inkling" if self.call_format == "inkling"
                         else "qwen4" if self.qwen4 else None)
         openers = TURN_OPENERS_OF_PRE.get(pre) or TURN_OPENERS[self.call_format]
         # templates that read a tool as OpenAI sends it, {"type": "function", "function": {...}}: Gemma's and DeepSeek's
@@ -8239,6 +8273,7 @@ class Service:
                 "dsml": ("<" + DSML + "tool_calls>", "<" + DSML + "invoke", DSML),
                 "lfm2": (LFM2_CALL,),
                 "inkling": ("<|content_invoke_tool_json|>",),
+                "atem": ("<atem:function_calls>",),
             }.get(self.call_format, (CALL_START,))
         ban_ids = []
         for marker in tool_openers:
@@ -8741,8 +8776,7 @@ class Service:
         tok = load_tokenizer(tpath)
         if tok is None:
             raise ValueError(f"{target['id']} cannot be loaded: its tokenizer is missing ({tpath})")
-        tpl = tpath / "chat_template.jinja"
-        return cfg, settings, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja")
+        return cfg, settings, tok, load_chat_template(tpath)
 
     def _switch_to(self, target: dict) -> None:
         """The switch, run by the gate (serve/model_gate.py) while no request runs.  One model is in memory at a time:
@@ -8930,6 +8964,8 @@ class Service:
         not known accurately for this model/template."""
         if self.hy4:
             return ["none", "high", "max"]
+        if self.call_format == "atem":
+            return ["none", "low", "medium", "high", "xhigh"]
         if self.call_format == "inkling":
             return ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
         if self.qwen4:
@@ -8962,6 +8998,12 @@ class Service:
         if self.hy4:
             norm = hy4_dialect.normalize_effort(raw_default)
             default_effort: str | None = "none" if norm == "no_think" else norm
+        elif self.call_format == "atem":
+            if raw_default in (None, ""):
+                default_effort = "high"
+            else:
+                low = str(raw_default).strip().lower()
+                default_effort = "none" if low in ("off", "none") else low
         elif self.call_format == "inkling":
             if raw_default in (None, ""):
                 raw = self.inkling_default_effort()
@@ -11034,6 +11076,9 @@ class Service:
             kwargs["reasoning_effort"] = "high"
         if self.openai_tools and tools:   # their templates read a tool as OpenAI sends it (_read_tokenizer())
             tools = [{"type": "function", "function": t} for t in tools]
+        if self.call_format == "atem":
+            prompt = self.template.render(messages, tools=tools, **glimmer_template_kwargs(kwargs))
+            return prompt + GLIMMER_TEXT_OPEN if off else prompt
         if self.call_format == "inkling":
             if getattr(self.template, "_has_emit_effort", False):
                 return self._render_inkling_cached(messages, tools, kwargs, off)
@@ -11511,7 +11556,9 @@ class Service:
         )
         kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
               if effort_at_end else dict(kwargs))
-        if self.call_format == "inkling":
+        if self.call_format == "atem":
+            kw = {**self.template_tokens, **glimmer_template_kwargs(kwargs)}
+        elif self.call_format == "inkling":
             kw = inkling_template_kwargs(kwargs, default=self.inkling_default_effort())
         elif self.hy4:
             kw = hy4_dialect.template_kwargs(kwargs)
@@ -13399,7 +13446,10 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
-                            if self.call_format == "inkling":
+                            if self.call_format == "atem":
+                                text = (REASONING_WRAP_UP.partition("\n" + THINK_END)[0] + GLIMMER_EOM
+                                        + GLIMMER_START + "assistant" + (force or GLIMMER_TEXT_OPEN))
+                            elif self.call_format == "inkling":
                                 # #273: Inkling 2's thinking is a block of its own.  End it as the model does and open
                                 # the next one, whose kind (text, or a call's tool name) the model writes; a forced
                                 # call's opening starts with that INK_MSG itself.  Under constrained decoding, open the
@@ -13412,6 +13462,8 @@ class Service:
                             else:
                                 text = closed_with(REASONING_WRAP_UP, parser.think_end,
                                                    compact=self.compact_think) + (force or "")
+                        elif self.call_format == "atem":
+                            text = force
                         elif self.call_format == "inkling":     # a block of its own: no blank line before it
                             text = force
                         else:
@@ -16613,12 +16665,25 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
 
 
 def load_tokenizer(tpath: Path):
-    """The tokenizer of a model's tokenizer directory (tools/strata_tokenizer.py wrote it), or None when the
-    directory has none."""
+    """The tokenizer of a model's tokenizer directory (tools/strata_tokenizer.py wrote it), or a GGUF file's
+    embedded tokenizer, or None when neither exists."""
+    import strata_tokenizer as ST
+    if tpath.is_file() and tpath.suffix.lower() == ".gguf":
+        return ST.Tokenizer.from_gguf(tpath)
     if not (tpath / "vocab.json").exists():
         return None
-    import strata_tokenizer as ST
     return ST.Tokenizer.from_dir(tpath)
+
+
+def load_chat_template(tpath: Path) -> ChatTemplate:
+    """The chat template from a tokenizer directory or directly from a GGUF file's metadata."""
+    if tpath.is_file() and tpath.suffix.lower() == ".gguf":
+        from gguf_reader import GGUFFile
+        src = GGUFFile(tpath).metadata.get("tokenizer.chat_template")
+        if isinstance(src, str) and src:
+            return ChatTemplate(source=src)
+    tpl = tpath / "chat_template.jinja"
+    return ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja")
 
 
 def engine_exe(cfg: dict) -> str:
@@ -17237,18 +17302,20 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     tok = ByteTokenizer()
     tcfg = {}
     tpath = Path(a.tokenizer)
-    if a.engine == "strata" and not (tpath / "vocab.json").exists():
+    tpath_is_gguf = tpath.is_file() and tpath.suffix.lower() == ".gguf"
+    if a.engine == "strata" and not tpath_is_gguf and not (tpath / "vocab.json").exists():
         _ensure_shape_tokenizer(cfg, tpath)
-    if a.engine == "strata" and not (tpath / "vocab.json").exists():
+    if a.engine == "strata" and not tpath_is_gguf and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
-    if (tpath / "vocab.json").exists():
+    if tpath_is_gguf or (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
-        try:                                            # the pack's pre-tokenizer name and special ids
-            tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
+        if not tpath_is_gguf:
+            try:                                            # the pack's pre-tokenizer name and special ids
+                tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
         try:
-            tok = load_tokenizer(tpath)                 # as a switch reads it: Tokenizer.from_dir, which takes merges.json too
+            tok = load_tokenizer(tpath)                 # as a switch reads it: Tokenizer.from_dir or Tokenizer.from_gguf
         except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
             ap.error(f"the model's tokenizer ({tpath}): {e}")
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
@@ -17306,9 +17373,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             "Thinking about it.</think>\n\nHello from the mock engine."],
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
-    # the model's own chat template (exported with its tokenizer), else the original model's
-    tpl = tpath / "chat_template.jinja"
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+    # the model's own chat template (exported with its tokenizer or embedded in the GGUF), else the original model's
+    svc = Service(engine, tok, load_chat_template(tpath),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
@@ -17318,7 +17384,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling" if svc.call_format == "inkling"
+        svc.set_family("hy4" if svc.hy4 else "glimmer" if svc.call_format == "atem"
+                       else "inkling" if svc.call_format == "inkling"
                        else "qwen4" if svc.qwen4 else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text

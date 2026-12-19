@@ -7,6 +7,7 @@ that says "this model writes XML calls" and the parser the server picks cannot d
     json  `<tool_call>` around a JSON object `{"name": ..., "arguments": {...}}` (Qwen3, Hermes)
     dsml  DeepSeek-V4's `<｜DSML｜...>` blocks
     hy4   Tencent Hy4-Flash's `<tool_calls:opensource>` / `<arg_key:opensource>` tagged tokens (serve/hy4_dialect.py translates them to the xml form)
+    atem  Meta Muse Glimmer's `<atem:function_calls>` / `<atem:invoke>` / `<atem:parameter>` blocks
     none  the template has no tool section
     other the template documents tools in a form this module does not know
 """
@@ -16,6 +17,7 @@ import re
 
 _DSML = "｜DSML｜"          # the full-width bars DeepSeek's template writes
 _HY4 = "<tool_calls{}>"          # Tencent Hy4-Flash: its template builds `<tool_calls:opensource>` from this and the suffix variable
+_ATEM = "<atem:function_calls>"  # Meta Muse Glimmer: recipient-channel ATEM XML tool calls
 _XML_OPEN = re.compile(r"<function=[^>]*>")
 
 
@@ -27,6 +29,8 @@ def tool_format(source: str) -> str:
         return "dsml"
     if _HY4 in source:
         return "hy4"
+    if _ATEM in source and "<atem:invoke" in source:
+        return "atem"
     has_call = "<tool_call>" in source
     if has_call and _XML_OPEN.search(source) and "<parameter=" in source:
         return "xml"

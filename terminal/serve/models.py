@@ -33,6 +33,7 @@ BACKENDS = {
     "deepseek4": "deepseek4",
     "lfm2moe": "lfm2moe",
     "flint": "flint",
+    "muse-glimmer": "muse-glimmer",
     "kolibri1": "kolibri1",
     "laguna": "laguna",
     "inkling2_loop": "inkling2_loop",
@@ -133,9 +134,10 @@ def describe(config: Path) -> dict | None:
         "status": "available", "problem": None,
     }
     tok = Path(cfg.get("tokenizer") or "")
+    tok_is_gguf = tok.is_file() and tok.suffix.lower() == ".gguf"
     if not exe.exists():
         e["status"], e["problem"] = "unavailable", f"the engine is missing ({exe})"
-    elif not (tok / "vocab.json").exists():
+    elif not tok_is_gguf and not (tok / "vocab.json").exists():
         e["status"], e["problem"] = "unavailable", f"the tokenizer is missing ({tok})"
     if path is not None and path.suffix == ".gguf":
         if not path.exists():
