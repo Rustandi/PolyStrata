@@ -20,16 +20,31 @@ to try a single message with the same settings.
 
 ## Prompt lookup
 
-The default `--window 8` checks one known token and up to seven guesses from previous text
-in a single pass. It needs no extra model. Use `--window 1` for serial decoding. The window
-controls verification during generation and leaves the model's 2,048-token local attention
-window unchanged. Larger lookup bursts are disabled for Glimmer because they produced
-repeated text in testing.
+Prompt lookup guesses what comes next from text the model has already seen. It needs no
+extra model. The default `--window 8` sets a ceiling of eight rows per verification call.
+One row holds the known token. The policy can choose fewer than seven guesses or skip
+lookup altogether. Use `--window 1` for serial decoding. Neither setting changes the
+model's 2,048-token local attention window.
 
-Add `--compare-lookup` to the check command to compare the default with `--window 1`.
-It runs six greedy requests per process, including an exact copy and a Python function.
-The check requires both accepted and rejected guesses, identical generated token IDs
-including intermediate messages, and an end of turn for each reply.
+Glimmer uses the bounded verification path. It refuses the separate burst path even for
+short calls. When only part of a burst was accepted, rollback erased earlier keys and
+values in the sliding-window cache. Burst verification and replay could also change a
+greedy choice by using a different reduction order.
+
+### Checking lookup against serial decoding
+
+Rebuild `strata-poly` and add `--compare-lookup` to the check command. Each of nine prompts
+runs in a fresh `--window 1` process, so this check takes several model loads. The prompts
+include multilingual copying, two Python functions and repeated lines with changing endings.
+The check then runs two passes of 13 requests each. Each pass repeats one prompt and tests
+output limits of 7, 8 and 9 tokens against the corresponding serial prefixes.
+
+The first pass uses the default policy. The second sets a flat cost table for that process
+only to exercise wider windows. It uses `STRATA_POLY_TRACE_LOOKUP=1` to count the rows
+verified and kept by each bounded lookup call. It must see both full and partial keeps
+at eight rows. Both passes check every generated token ID, including intermediate messages,
+and the finish reason. At least two distinct prompts must each have accepted and rejected
+guesses. The exact counts can vary with timing.
 
 For direct engine use, pass token IDs with `--tokens` or the native `--serve` protocol. Render the
 GGUF template with its BOS token and parse the assistant message addressed to `user`. The end of
@@ -38,5 +53,7 @@ a message to `self` is an intermediate boundary. Stopping there discards the ans
 ## Limits
 
 This path runs one text sequence on one CUDA GPU with FP16 KV. The dense projections must fit on
-the GPU alongside the cache and scratch buffers. The check ran on a 16 GiB RTX 4080.
+the GPU alongside the cache and scratch buffers. On a 16 GiB GPU use `--prompt-batch 128`
+as in the check. The default batch of 1,024 left no free memory reported by CUDA on the
+16 GiB RTX 4080 at `--max-context 8192`.
 Vision, draft models, setup discovery and the HTTP chat API are outside this path.

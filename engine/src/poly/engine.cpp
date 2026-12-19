@@ -26655,6 +26655,8 @@ int Engine::max_burst_window() const {
 
 void Engine::burst_window(const int32_t* tokens, int t, bool picks,
                           const std::function<bool(int off, int count)>& on_slice, bool keep_logits) {
+    // max_burst_window() falls back to the ordinary window size even when bursts are disabled.
+    if (!can_burst_window()) throw std::logic_error("burst_window: disabled for this engine");
     full_graph_synced_ = false;
     clear_fused_draft();
     const int cap = max_burst_window();

@@ -2300,6 +2300,10 @@ struct Session {
                     kept.read(w, right + 1);
                 }
                 flush_tokens();
+                // --window is a cap. Report the actual width and keep count of bounded lookup calls.
+                static const bool trace_lookup = env_flag_truthy("STRATA_POLY_TRACE_LOOKUP");
+                if (trace_lookup && use.lookup)
+                    std::fprintf(stderr, "strata-poly: lookup rows=%d kept=%d\n", use.t, right + 1);
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
                 if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);

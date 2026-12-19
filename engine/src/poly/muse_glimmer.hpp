@@ -8,7 +8,8 @@ namespace strata::poly {
 
 class MuseGlimmer final : public Flint {
 public:
-    // Larger lookup bursts repeated the prompt instead of finishing the answer.
+    // Even a short burst can lose Flint's sliding-window cache on partial acceptance.
+    // Burst verification and replay also bypass the exact Q4_K path used by window().
     bool can_burst_window() const override { return false; }
 
 protected:

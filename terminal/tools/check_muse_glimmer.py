@@ -1,14 +1,17 @@
 """Exercise the native strata-poly decoder with Meta's Muse Glimmer 1.5 30B INT4 GGUF.
 
-Run the two greedy checks, compare lookup against serial decoding with
---compare-lookup, or supply --prompt to print one answer. Only the
-assistant's message to the user is displayed. See docs/MUSE_GLIMMER.md.
+Run the two greedy checks, compare default and wide lookup against fresh
+serial processes with --compare-lookup, or supply --prompt to print one
+answer. See docs/MUSE_GLIMMER.md.
 """
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import datetime
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -32,18 +35,38 @@ LOOKUP_CASES = [
      "No explanation.", None),
     ("Output only the word green.", "green"),
 ]
+FERRY = "The grey ferry left the harbour and headed "
+DIRECTIONS = ["north", "south", "east", "west", "up", "down"]
+MULTILINGUAL = "Selamat pagi, dunia! 水を飲みます。 Café crème — déjà vu? Ελληνικά, עברית, हिन्दी."
+STRESS_CASES = [
+    (f"Write the sentence '{FERRY}X' six times, one per line, replacing X in turn with: "
+     + ", ".join(DIRECTIONS) + ". Write only the six lines.",
+     "\n".join(FERRY + d for d in DIRECTIONS)),
+    ("Write a Python function is_prime(n) using trial division. Code only, no explanation.", None),
+    ("Copy this line exactly and write nothing else: " + MULTILINGUAL, MULTILINGUAL),
+]
+MAX_NEW = 384
 
 
-def generate(exe, model, prompts, *, serial=False):
-    # A single engine load also tests switching requests between short and long contexts.
-    commands = "".join("GEN 384 " + ",".join(map(str, ids)) + "\n" for ids in prompts)
+def generate(exe, model, requests, *, mode="normal"):
+    env = os.environ.copy()
+    if mode != "normal":
+        for name in ("STRATA_SPEC_FIXED", "STRATA_SPEC_FIXED_TABLE", "STRATA_POLY_TRACE_LOOKUP"):
+            env.pop(name, None)
+    if mode == "wide":
+        env.update(STRATA_SPEC_FIXED="1", STRATA_SPEC_FIXED_TABLE="1,1,1,1,1,1,1,1", STRATA_POLY_TRACE_LOOKUP="1")
+    commands = "".join(f"GEN {limit} " + ",".join(map(str, ids)) + "\n" for ids, limit in requests)
     result = subprocess.run(
         [exe, "--model", model, "--serve", "--max-context", "4096", "--prompt-batch", "128",
-         *(["--window", "1"] if serial else [])],
-        input=commands + "QUIT\n", stdout=subprocess.PIPE, text=True, check=True, timeout=600,
+         *(["--window", "1"] if mode == "serial" else [])],
+        input=commands + "QUIT\n", stdout=subprocess.PIPE, stderr=subprocess.PIPE if mode != "normal" else None,
+        text=True, env=env, timeout=600,
     )
+    if result.returncode:
+        raise SystemExit(f"{mode} engine exited with {result.returncode}: {(result.stderr or '')[-1000:]}")
     outputs, tokens = [], []
-    accepted = proposed = 0
+    counts = []
+    reused = False
     for line in result.stdout.splitlines():
         if line.startswith("ERR"):
             raise SystemExit(line)
@@ -51,15 +74,70 @@ def generate(exe, model, prompts, *, serial=False):
             tokens.append(int(line.split()[1]))
         if line.startswith("DONE "):
             fields = line.split()
-            if len(fields) < 8 or fields[5] != "stop" or int(fields[1]) != len(tokens):
-                raise SystemExit(f"Incomplete reply from strata-poly ({line})")
-            accepted += int(fields[6])
-            proposed += int(fields[7])
+            i = len(outputs)
+            if i >= len(requests) or len(fields) < 9:
+                raise SystemExit(f"Unexpected DONE in {mode}: {line}")
+            limit = requests[i][1]
+            complete = limit == MAX_NEW
+            if (not tokens or len(tokens) != int(fields[1]) or len(tokens) > limit
+                    or fields[5] != ("stop" if complete else "length") or (not complete and len(tokens) != limit)):
+                raise SystemExit(f"{mode} case {i + 1}: unexpected reply length or finish ({line})")
+            accepted, proposed, prefix = map(int, fields[6:9])
+            reused |= prefix > 0
+            if not 0 <= accepted <= proposed or (mode == "serial" and proposed):
+                raise SystemExit(f"{mode} case {i + 1}: unexpected guesses {accepted}/{proposed}")
+            counts.append((accepted, proposed))
             outputs.append(tokens)
             tokens = []
-    if len(outputs) != len(prompts) or tokens:
+    if len(outputs) != len(requests) or tokens:
         raise SystemExit("Missing or extra engine replies")
-    return outputs, accepted, proposed
+    if mode in ("default", "wide") and not reused:
+        raise SystemExit(f"{mode}: none of the repeated prompts reused a prefix")
+    if mode == "wide":
+        verify_windows(result.stderr, sum(p for _, p in counts))
+    return outputs, counts
+
+
+def verify_windows(log, proposed):
+    widths = Counter()
+    partial = 0
+    for rows, kept in re.findall(r"^strata-poly: lookup rows=(\d+) kept=(\d+)$", log, re.MULTILINE):
+        rows, kept = int(rows), int(kept)
+        if not 1 <= kept <= rows <= 8:
+            raise SystemExit(f"Invalid lookup window: {rows} rows, {kept} kept")
+        widths[rows] += 1
+        partial += rows == 8 and kept < rows
+    if not 0 < partial < widths[8]:
+        raise SystemExit("Expected both full and partial keeps at 8 rows. Rebuild strata-poly with lookup tracing.")
+    if sum((n - 1) * count for n, count in widths.items()) != proposed:
+        raise SystemExit("Lookup trace disagrees with the number of guesses offered")
+    print(f"PASS  {widths[8]} eight-row windows, {partial} partly kept")
+
+
+def compare_lookup(exe, model, prompts):
+    # Each reference starts with an empty cache. Lookup uses one process per policy.
+    requests = [(ids, MAX_NEW) for ids in prompts]
+    reference = []
+    for i, request in enumerate(requests, 1):
+        replies, _ = generate(exe, model, [request], mode="serial")
+        reference.append(replies[0])
+        print(f"Serial reference {i}/{len(prompts)}", flush=True)
+    # Repeat the near-copy immediately before cutting it off around the window boundary.
+    near = len(CASES) + len(LOOKUP_CASES)
+    for limit in (MAX_NEW, 7, 8, 9):
+        requests.append((prompts[near], limit))
+        reference.append(reference[near][:limit])
+    for mode in ("default", "wide"):
+        outputs, counts = generate(exe, model, requests, mode=mode)
+        for i, (got, want) in enumerate(zip(outputs, reference), 1):
+            if got != want:
+                pos = next((j for j, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
+                raise SystemExit(f"{mode} case {i} diverged at generated token {pos + 1}")
+        if sum(0 < a < p for a, p in counts[:len(prompts)]) < 2:
+            raise SystemExit(f"{mode}: expected both accepted and rejected guesses in at least two distinct cases")
+        print(f"PASS  {mode}: {len(outputs)} requests, {sum(map(len, outputs))} token IDs matched, "
+              f"{sum(a for a, _ in counts)}/{sum(p for _, p in counts)} guesses accepted")
+    return reference[:len(prompts)]
 
 
 def main():
@@ -68,7 +146,7 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--prompt", help="ask a single question instead of running the checks")
-    mode.add_argument("--compare-lookup", action="store_true", help="check every generated ID against --window 1")
+    mode.add_argument("--compare-lookup", action="store_true", help="check both policies against fresh --window 1 runs")
     args = parser.parse_args()
     meta = GGUFFile(args.model).metadata
     if meta.get("general.architecture") != "muse-glimmer":
@@ -81,29 +159,22 @@ def main():
         template = ChatTemplate(path)
     cases = CASES if args.prompt is None else [(args.prompt, None)]
     if args.compare_lookup:
-        cases = CASES + LOOKUP_CASES
+        cases = CASES + LOOKUP_CASES + STRESS_CASES
     date = "2026-12-19" if args.prompt is None else datetime.date.today().isoformat()
     prompts = []
     for text, _ in cases:
         rendered = template.render([{"role": "user", "content": text}], bos_token=bos,
                                    current_date=date, reasoning_effort="low")
         ids = tok.encode(rendered, parse_special=True)
-        if len(ids) + 384 > 4096:
-            parser.error("prompt leaves fewer than 384 tokens for the reply")
+        if len(ids) + MAX_NEW > 4096:
+            parser.error(f"prompt leaves fewer than {MAX_NEW} tokens for the reply")
         prompts.append(ids)
     if args.prompt is None and len(prompts[1]) <= meta["muse-glimmer.attention.sliding_window"] + 128:
         raise SystemExit("The recall check needs to wrap the sliding-window ring")
-    outputs, accepted, proposed = generate(args.exe, args.model, prompts)
     if args.compare_lookup:
-        baseline, _, serial_guesses = generate(args.exe, args.model, prompts, serial=True)
-        if serial_guesses or not 0 < accepted < proposed:
-            raise SystemExit(f"Expected both accepts and rejects with lookup ({accepted}/{proposed}), "
-                             f"zero guesses with --window 1 ({serial_guesses})")
-        for i, (got, want) in enumerate(zip(outputs, baseline), 1):
-            if got != want:
-                pos = next((j for j, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
-                raise SystemExit(f"Case {i} diverged at generated token {pos + 1}")
-        print(f"PASS  {sum(map(len, outputs))} token IDs matched, {accepted}/{proposed} guesses accepted")
+        outputs = compare_lookup(args.exe, args.model, prompts)
+    else:
+        outputs, _ = generate(args.exe, args.model, [(ids, MAX_NEW) for ids in prompts])
     for ids, output, (_, expected) in zip(prompts, outputs, cases):
         if not output or output[-1] != meta["tokenizer.ggml.eot_token_id"]:
             raise SystemExit("Missing end of turn")
@@ -118,6 +189,8 @@ def main():
             print(f"PASS  {len(ids)} prompt tokens, {len(output)} generated, matched serial decoding")
         elif answer != expected:
             raise SystemExit(f"Expected {expected!r}, got {answer!r}")
+        elif args.compare_lookup:
+            print(f"PASS  {len(ids)} prompt tokens, {len(output)} generated, exact answer")
         else:
             print(f"PASS  {len(ids)} prompt tokens, {len(output)} generated, answer {answer}")
 

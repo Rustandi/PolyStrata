@@ -14,6 +14,9 @@
 #include "runtime.hpp"
 #include "inkling2_bell_test.hpp"
 #include "fattn.hpp"
+#if defined(STRATA_POLY_MUSE_GLIMMER)
+#include "muse_glimmer.hpp"
+#endif
 #include "qwen4.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
@@ -1198,6 +1201,22 @@ int main() {
                MetalElasticReserveTestAccess::effective_host_reserve(SIZE_MAX - 1024, 4096) == SIZE_MAX,
                "metal external reserve handles sub-256 floor, uncapped >24 GiB Macs, zero floor, and overflow saturation");
     }
+
+#if defined(STRATA_POLY_MUSE_GLIMMER)
+    // Glimmer must reject even a short burst before touching any cache. No weights needed.
+    {
+        MuseGlimmer glimmer;
+        expect(!glimmer.can_burst_window(), "Muse Glimmer uses bounded lookup only");
+        const int32_t tokens[2] = {1, 2};
+        bool refused = false;
+        try {
+            glimmer.burst_window(tokens, 2, false, nullptr);
+        } catch (const std::logic_error& e) {
+            refused = std::string(e.what()).find("disabled") != std::string::npos;
+        }
+        expect(refused, "Muse Glimmer rejects a direct burst_window call");
+    }
+#endif
 
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
