@@ -178,6 +178,105 @@ class MuseGlimmerServeTests(unittest.TestCase):
         self.assertIn('<|start|>tool Read<|message|><tool_output name="Read">\nprint(42)\n</tool_output><|eot|>', rendered)
         self.assertTrue(rendered.endswith("<|start|>assistant"))
 
+    def test_vision_image_marks_and_prompt_expansion(self) -> None:
+        gguf = ROOT.parents[1] / "models/meta-models-Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+        if not gguf.is_file():
+            self.skipTest("Muse Glimmer GGUF not present locally")
+        import struct
+        import tempfile
+
+        tpl = server.load_chat_template(gguf)
+        tok = server.load_tokenizer(gguf)
+
+        class _FakeEngine:
+            max_context = 65536
+            known_ctx = 65536
+            starting = False
+            info = {"vision_shm": 0}
+            split_engine = False
+            hy4_engine = False
+
+        with tempfile.TemporaryDirectory() as td:
+            sve = Path(td) / "a1b2c3d4e5f60708.sve"
+            n_img = 6
+            sve.write_bytes(struct.pack("<5i", 0x31455653, n_img, n_img, 1, 6656) + b"\x00" * (n_img * 6656 * 4))
+
+            class _FakeVision:
+                dir = Path(td)
+                cpu_only = True
+                elastic = False
+
+                def all_cached(self, imgs):
+                    return True
+
+                def encode_all(self, imgs, cancel=None):
+                    return [(sve, n_img) for _ in imgs]
+
+            svc = server.Service(
+                _FakeEngine(),
+                tok,
+                tpl,
+                model_name="muse-glimmer-1.5-30b-int4",
+                vision=_FakeVision(),
+            )
+            self.assertEqual(svc.call_format, "atem")
+            self.assertEqual(svc.image_marks, ("<|patch|>", None, ("<|image_start|>", "<|image_end|>")))
+
+            pad_id = tok.encode("<|patch|>", parse_special=True)[0]
+            img_start_id = tok.encode("<|image_start|>", parse_special=True)[0]
+            img_end_id = tok.encode("<|image_end|>", parse_special=True)[0]
+
+            # User text quoting literal <|patch|> alongside a real image must NOT steal the image's slot.
+            req = {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "The literal tag <|patch|> appears before the photo:"},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                        ],
+                    }
+                ]
+            }
+            msgs, tools, kw = frontend.anthropic_to_messages(req)
+            ids, _, _ = svc.prepare(msgs, tools, kw, max_new=64)
+            self.assertEqual(svc.embeddings.pad, pad_id)
+            self.assertEqual(ids.count(pad_id), n_img)
+            self.assertEqual(ids.count(img_start_id), 1)
+            self.assertEqual(ids.count(img_end_id), 1)
+            s_idx = ids.index(img_start_id)
+            self.assertEqual(ids[s_idx:s_idx + n_img + 2], [img_start_id] + [pad_id] * n_img + [img_end_id])
+            svc.drop_embeddings()
+
+            # Tool result carrying an image block (e.g., Claude Code Read on an image file).
+            req_tool = {
+                "messages": [
+                    {"role": "user", "content": "Inspect screen.png"},
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "screen.png"}}],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "t1",
+                                "content": [
+                                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "BBBB"}},
+                                ],
+                            }
+                        ],
+                    },
+                ]
+            }
+            msgs2, tools2, kw2 = frontend.anthropic_to_messages(req_tool)
+            ids2, _, _ = svc.prepare(msgs2, tools2, kw2, max_new=64)
+            self.assertEqual(ids2.count(pad_id), n_img)
+            self.assertEqual(ids2.count(img_start_id), 1)
+            self.assertEqual(ids2.count(img_end_id), 1)
+            svc.drop_embeddings()
+
 
 if __name__ == "__main__":
     unittest.main()

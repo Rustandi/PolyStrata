@@ -19,6 +19,7 @@ public:
     // Even a short burst can lose Flint's sliding-window cache on partial acceptance.
     // Burst verification and replay also bypass the exact Q4_K path used by window().
     bool can_burst_window() const override { return false; }
+    bool sees() const override { return true; }
 
     void set_prompt_end_hint(int64_t end_pos) override {
         df2_prompt_end_hint_ = end_pos;

@@ -1210,6 +1210,7 @@ int main() {
     {
         MuseGlimmer glimmer;
         expect(!glimmer.can_burst_window(), "Muse Glimmer uses bounded lookup only");
+        expect(glimmer.sees(), "Muse Glimmer reads pictures");
         const int32_t tokens[2] = {1, 2};
         bool refused = false;
         try {
